@@ -1,6 +1,6 @@
 {
-  "version": "1.9",
-  "url": "https://github.com/kyrylopov/Kernels/releases/download/v1.9/Kernel_AI.exe",
-  "sha256": "031ce69845e432722abdd421e788446b11ed0ae48d4c9b92ca8998cc47ceb81a",
-  "notes": "Kernel AI 1.9 — сборка с GitHub-обновлениями"
+  "version": "1.10",
+  "url": "https://github.com/kyrylopov/Kernels/releases/download/v1.10/Kernel_AI.exe",
+  "sha256": "hash_031CE69845E432722ABDD421E788446B11ED0AE48D4C9B92CA8998CC47CEB81A",
+  "notes": "Прокрутка, обновления в настройках, монитор быстрее, Qwen3 14B, markdown при печати"
 }
