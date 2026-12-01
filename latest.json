@@ -1,6 +1,6 @@
 {
-  "version": "1.12",
-  "url": "https://github.com/kyrylopov/Kernels/releases/download/v1.12/Kernel_AI.exe",
-  "sha256": "e058499ac3b0cfce53aee4b9287eb455057fbdeb0028c2c7c6238861750484d9",
-  "notes": "Без прыжков текста при генерации. Во время ответа строка «где считает модель» обновляется по нагрузке GPU/CPU. Меню «Копировать» без яркой белой рамки."
+  "version": "1.13",
+  "url": "https://github.com/kyrylopov/Kernels/releases/download/v1.13/Kernel_AI.exe",
+  "sha256": "2bafbe17995eea8ba37ea3f24ed876e3e7c27ec64546948287e99c5d1984b1f1",
+  "notes": "Меню «Вставить» стабильно у курсора. Поле ввода до 12 строк. Плавная чуть более медленная прокрутка везде."
 }
