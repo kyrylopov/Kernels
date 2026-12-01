@@ -1,6 +1,6 @@
 {
-  "version": "1.11",
-  "url": "https://github.com/kyrylopov/Kernels/releases/download/v1.11/Kernel_AI.exe",
-  "sha256": "7c88d49fcc961f0a94adfa2cbfa986f82affba375f7530fb4b14a245c09dbad2",
-  "notes": "Одинаковая прокрутка везде, обновления в настройках без лишних окон, монитор быстрее, Qwen3 14B"
+  "version": "1.12",
+  "url": "https://github.com/kyrylopov/Kernels/releases/download/v1.12/Kernel_AI.exe",
+  "sha256": "e058499ac3b0cfce53aee4b9287eb455057fbdeb0028c2c7c6238861750484d9",
+  "notes": "Без прыжков текста при генерации. Во время ответа строка «где считает модель» обновляется по нагрузке GPU/CPU. Меню «Копировать» без яркой белой рамки."
 }
