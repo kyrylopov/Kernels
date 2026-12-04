@@ -1,0 +1,29 @@
+[
+  {
+    "name": "Tema Q R7.0",
+    "command": "ollama run hf.co/mradermacher/Tema_Q-R7.0-GGUF:Q4_K_M",
+    "category": "Лёгкая",
+    "size": "7.3 ГБ",
+    "memory": "9 ГБ видеопамяти или ОЗУ (на ОЗУ медленнее)",
+    "description": "Модель попроще и пошустрее, на базе Gemma 3 12B. Понимает изображения.",
+    "vision": true
+  },
+  {
+    "name": "WeirdCompound 24B v1.7",
+    "command": "ollama run hf.co/mradermacher/WeirdCompound-v1.7-24b-GGUF:Q4_K_M",
+    "category": "Мощная",
+    "size": "14.3 ГБ",
+    "memory": "16 ГБ видеопамяти или ОЗУ (на ОЗУ медленнее)",
+    "description": "Более мощная модель на 24 млрд параметров. Лучше рассуждает, но требует сильный компьютер.",
+    "vision": false
+  },
+  {
+    "name": "Qwen3 Abliterated 14B",
+    "command": "ollama run huihui_ai/qwen3-abliterated:14b",
+    "category": "Для кода",
+    "size": "~9 ГБ (зависит от квантизации)",
+    "memory": "Рекомендуется 12+ ГБ видеопамяти или ОЗУ",
+    "description": "Сильная модель для кода и сложного разбора. Перед ответом часто долго «думает» — это нормально, не зависание. Изображения не понимает.",
+    "vision": false
+  }
+]

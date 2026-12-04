@@ -1,0 +1,1194 @@
+"""Kernel AI shared core helpers extracted from the original app.py.
+UI-specific CustomTkinter code is intentionally excluded.
+"""
+import base64
+import json
+import logging
+import logging.handlers
+import os
+import platform
+import queue
+import random
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tkinter as tk
+import tkinter.font as tkfont
+import urllib.request
+import uuid
+import webbrowser
+
+
+try:
+    import psutil
+except ImportError:
+    psutil = None
+
+
+def setup_https():
+    """На «чистой» Windows системных сертификатов может не хватать, из-за чего скачивание
+    по HTTPS падает с CERTIFICATE_VERIFY_FAILED. Берём проверенный набор сертификатов из certifi."""
+    try:
+        import ssl
+        import certifi
+        ctx = ssl.create_default_context(cafile=certifi.where())
+        opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx))
+        urllib.request.install_opener(opener)
+    except Exception:
+        pass
+
+OLLAMA_URL = "http://localhost:11434"
+OLLAMA_INSTALLER_URL = "https://ollama.com/download/OllamaSetup.exe"
+OLLAMA_SITE = "https://ollama.com/download"
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+DETACHED = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+_OLLAMA_START_LOCK = threading.RLock()
+_OLLAMA_PROCESS = None
+HOME = os.path.expanduser("~")   # рабочая папка для внешних программ (не временная папка .exe)
+APP_VERSION = "2.0.8"
+# Адрес latest.json на GitHub (raw). Программа сверяет version с APP_VERSION.
+UPDATE_MANIFEST_URL = "https://raw.githubusercontent.com/kyrylopov/Kernels/main/latest.json"
+
+# Цвета: (светлая тема, тёмная тема)
+BG = ("#d9d7cf", "#141517")            # фон окна и чата
+PANEL = ("#e8e6df", "#1c1e22")         # боковая панель, карточки
+AI_BUBBLE = ("#f0eee8", "#1c1e22")     # ответы модели
+INPUT_BG = ("#f4f3ee", "#1c1e22")      # строка ввода
+LINE = ("#bebbb1", "#2b2e33")
+LINE_STRONG = ("#a29e92", "#3a3e45")
+HOVER = ("#d2d0c7", "#262930")
+TEXT = ("#202327", "#e9eaec")
+MUTED = ("#555961", "#8c919a")
+ACCENT = ("#2f6fdb", "#5b93ef")
+ACCENT_HOVER = ("#2559b8", "#4a7fd6")
+ME_BUBBLE = ("#c8d8ee", "#25354d")
+CODE_BG = ("#e3e1d9", "#101113")
+
+
+def app_dir():
+    """Папка с ресурсами: внутри .exe это временная папка PyInstaller."""
+    return getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+
+
+def models_file():
+    """Если рядом с .exe лежит свой models.json, берём его (можно менять список без пересборки)."""
+    base = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) \
+        else os.path.dirname(os.path.abspath(__file__))
+    custom = os.path.join(base, "models.json")
+    return custom if os.path.exists(custom) else os.path.join(app_dir(), "models.json")
+
+
+def data_dir():
+    base = os.environ.get("APPDATA") or app_dir()
+    folder = os.path.join(base, "AIModelStore")
+    os.makedirs(folder, exist_ok=True)
+    return folder
+
+
+def settings_path():
+    return os.path.join(data_dir(), "settings.json")
+
+
+def chats_path():
+    return os.path.join(data_dir(), "chats.json")
+
+
+def load_settings():
+    try:
+        with open(settings_path(), encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_settings(data):
+    try:
+        with open(settings_path(), "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def load_chats():
+    try:
+        with open(chats_path(), encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def save_chats(chats):
+    """Persist conversations atomically and report failures instead of hiding them."""
+    tmp = chats_path() + ".tmp"
+    try:
+        os.makedirs(os.path.dirname(chats_path()), exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(chats, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, chats_path())
+        return True
+    except Exception as exc:
+        log_error("save chat history", exc)
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        return False
+
+
+def load_models():
+    with open(models_file(), encoding="utf-8") as f:
+        models = json.load(f)
+    # В JSON лежит та же команда, что вы вводили в терминале.
+    # Из неё берём название модели: всё, что идёт после "ollama run".
+    for m in models:
+        cmd = m["command"].strip()
+        for prefix in ("ollama run ", "ollama pull "):
+            if cmd.startswith(prefix):
+                cmd = cmd[len(prefix):]
+        m["id"] = cmd.strip()
+    return models
+
+
+# ---------- работа с Ollama ----------
+
+# ---------- голосовой ввод (whisper.cpp, работает офлайн) ----------
+WHISPER_QUALITY = {
+    "Точнее (small, около 470 МБ)": ("small", 487_601_967),
+    "Быстрее (base, около 140 МБ)": ("base", 147_951_465),
+}
+WHISPER_LANG = {"Русский": "ru", "English": "en", "Авто": "auto"}
+WHISPER_DEFAULT_QUALITY = "Точнее (small, около 470 МБ)"
+# С октября 2026 «последний» релиз whisper.cpp не содержит готовых программ: сборки выкладываются
+# отдельными предварительными релизами (b5454 и т.п.), поэтому ищем среди нескольких последних релизов.
+GITHUB_RELEASES_API = "https://api.github.com/repos/ggml-org/whisper.cpp/releases?per_page=30"
+WHISPER_ASSET_NAMES = ("whisper-bin-x64.zip", "whisper-bin-win-cpu-x64.zip")
+WHISPER_FALLBACK_URL = "https://github.com/ggml-org/whisper.cpp/releases/download/b5454/whisper-bin-x64.zip"
+WHISPER_MODEL_URLS = [
+    "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-{size}.bin",
+    "https://huggingface.co/ggml-org/whisper.cpp/resolve/main/ggml-{size}.bin",
+]
+
+
+def draw_mic_icon(color, size=96):
+    """Рисуем значок микрофона сами, чтобы не зависеть от шрифтов Windows."""
+    from PIL import Image, ImageDraw
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    w = size
+    line = max(2, int(0.07 * w))
+    d.rounded_rectangle([0.36 * w, 0.08 * w, 0.64 * w, 0.56 * w], radius=0.14 * w, fill=color)
+    d.arc([0.24 * w, 0.28 * w, 0.76 * w, 0.76 * w], start=0, end=180, fill=color, width=line)
+    d.line([0.5 * w, 0.76 * w, 0.5 * w, 0.9 * w], fill=color, width=line)
+    d.line([0.35 * w, 0.9 * w, 0.65 * w, 0.9 * w], fill=color, width=line)
+    return img
+
+
+def whisper_dir():
+    """Папку выбираем с латинским путём: whisper.cpp плохо работает с русскими буквами в пути."""
+    candidates = [os.path.join(os.environ.get("ProgramData", r"C:\ProgramData"), "AIModelStore", "whisper"),
+                  os.path.join(os.environ.get("PUBLIC", r"C:\Users\Public"), "AIModelStore", "whisper")]
+    for path in candidates:
+        try:
+            os.makedirs(path, exist_ok=True)
+            probe = os.path.join(path, ".test")
+            with open(probe, "w") as f:
+                f.write("1")
+            os.remove(probe)
+            return path
+        except Exception:
+            continue
+    path = os.path.join(data_dir(), "whisper")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def find_whisper_exe():
+    base = os.path.join(whisper_dir(), "bin")
+    for root, _, files in os.walk(base):
+        for name in ("whisper-cli.exe", "main.exe"):
+            if name in files:
+                return os.path.join(root, name)
+    return None
+
+
+def whisper_model_path(size):
+    return os.path.join(whisper_dir(), f"ggml-{size}.bin")
+
+
+def whisper_model_ready(size):
+    path = whisper_model_path(size)
+    return os.path.exists(path) and os.path.getsize(path) > 50 * 2**20
+
+
+def download_to(url, path, progress=None):
+    """Скачивание с запасным вариантом через curl (как при установке Ollama)."""
+    tmp = path + ".part"
+    last_t = [0.0]
+    last_done = [-1]
+
+    def hook(blocks, block_size, total):
+        if not progress or total <= 0:
+            return
+        done = min(blocks * block_size, total)
+        now = time.time()
+        # Троттлинг: не чаще 4 раз/с, чтобы не забивать UI-очередь
+        if now - last_t[0] < 0.25 and done != total and (done - last_done[0]) < max(total // 100, 1):
+            return
+        last_t[0] = now
+        last_done[0] = done
+        progress(done, total)
+
+    try:
+        urllib.request.urlretrieve(url, tmp, hook)
+    except Exception as first_error:
+        curl = shutil.which("curl.exe") or shutil.which("curl")
+        if not curl:
+            raise first_error
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        r = subprocess.run([curl, "-L", "--fail", "--retry", "3", "-s", "-o", tmp, url],
+                           creationflags=NO_WINDOW, cwd=HOME)
+        if r.returncode != 0:
+            raise RuntimeError(f"не удалось скачать файл (curl, код {r.returncode})")
+    os.replace(tmp, path)
+
+
+def download_first(urls, path, progress=None):
+    """Пробуем адреса по очереди, пока один не сработает."""
+    errors = []
+    for url in urls:
+        try:
+            download_to(url, path, progress)
+            return
+        except Exception as e:
+            errors.append(str(e))
+    raise RuntimeError("; ".join(errors[-2:]) or "не удалось скачать файл")
+
+
+def whisper_engine_urls():
+    urls = []
+    try:
+        req = urllib.request.Request(GITHUB_RELEASES_API, headers={"User-Agent": "KernelAI"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            releases = json.load(r)
+        for rel in releases:                     # от новых к старым, включая предварительные
+            for asset in rel.get("assets", []):
+                if asset.get("name", "").lower() in WHISPER_ASSET_NAMES:
+                    urls.append(asset["browser_download_url"])
+            if urls:
+                break
+    except Exception:
+        pass
+    urls.append(WHISPER_FALLBACK_URL)
+    return urls
+
+
+def install_whisper_engine(progress=None):
+    import zipfile
+    zpath = os.path.join(whisper_dir(), "engine.zip")
+    download_first(whisper_engine_urls(), zpath, progress)
+    bin_dir = os.path.join(whisper_dir(), "bin")
+    shutil.rmtree(bin_dir, ignore_errors=True)
+    with zipfile.ZipFile(zpath) as z:
+        z.extractall(bin_dir)
+    os.remove(zpath)
+    if not find_whisper_exe():
+        raise RuntimeError("в загруженном архиве нет программы распознавания")
+
+
+def ensure_whisper_model(size, progress=None):
+    if whisper_model_ready(size):
+        return
+    download_first([u.format(size=size) for u in WHISPER_MODEL_URLS], whisper_model_path(size), progress)
+    if not whisper_model_ready(size):
+        raise RuntimeError("файл модели распознавания скачался не полностью")
+
+
+def clean_transcript(text):
+    text = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", text)     # [BLANK_AUDIO], (музыка) и т.п.
+    return " ".join(text.split())
+
+
+VC_REDIST_URL = "https://aka.ms/vs/17/release/vc_redist.x64.exe"
+# STATUS_DLL_NOT_FOUND — типичный код, когда не хватает VCRUNTIME140.dll и т.п.
+_VC_MISSING_CODES = {3221225781, -1073741515, 0xC0000135}
+
+
+def vc_redist_marker():
+    return os.path.join(data_dir(), "vc_redist_ok.txt")
+
+
+def vc_redist_installed_hint():
+    """Грубая проверка: есть ли типичные DLL Visual C++ в System32."""
+    sys_root = os.environ.get("SystemRoot", r"C:\Windows")
+    candidates = [
+        os.path.join(sys_root, "System32", "VCRUNTIME140.dll"),
+        os.path.join(sys_root, "System32", "MSVCP140.dll"),
+        os.path.join(sys_root, "System32", "VCRUNTIME140_1.dll"),
+    ]
+    return all(os.path.exists(p) for p in candidates[:2])
+
+
+# ---------- чтение вложений: текст, код, Word, PDF ----------
+_ATT_CACHE = {}
+MAX_ATTACH_CHARS = 200_000
+
+
+def read_attachment_text(path):
+    """Возвращает текст файла. PDF и Word разбираются сами, остальное читается как текст."""
+    try:
+        stamp = os.path.getmtime(path)
+    except OSError:
+        stamp = 0
+    cached = _ATT_CACHE.get(path)
+    if cached and cached[0] == stamp:
+        return cached[1]
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".docx":
+        import html
+        import zipfile
+        with zipfile.ZipFile(path) as z:
+            xml = z.read("word/document.xml").decode("utf-8", errors="replace")
+        xml = re.sub(r"</w:p>", "\n", xml)
+        xml = re.sub(r"<w:tab\s*/>", "\t", xml)
+        xml = re.sub(r"<w:br[^>]*/>", "\n", xml)
+        text = html.unescape(re.sub(r"<[^>]+>", "", xml))
+    elif ext == ".pdf":
+        try:
+            from pypdf import PdfReader
+        except ImportError:
+            raise RuntimeError("для чтения PDF не хватает библиотеки pypdf (python -m pip install pypdf)")
+        reader = PdfReader(path)
+        text = "\n\n".join((page.extract_text() or "") for page in reader.pages)
+        if not text.strip():
+            raise RuntimeError("в этом PDF нет текста (возможно, это скан, то есть картинки)")
+    else:
+        with open(path, "rb") as f:
+            raw = f.read()
+        for enc in ("utf-8-sig", "cp1251"):
+            try:
+                text = raw.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        else:
+            text = raw.decode("utf-8", errors="replace")
+    _ATT_CACHE[path] = (stamp, text)
+    return text
+
+
+def estimate_tokens_text(text):
+    """Оценка числа токенов: кириллица «дороже» латиницы (примерно 2.6 и 3.8 символа на токен)."""
+    if not text:
+        return 0
+    cyr = len(re.findall(r"[а-яёА-ЯЁ]", text))
+    other = len(text) - cyr
+    return max(1, int(cyr / 2.6 + other / 3.8))
+
+
+def read_context_length(model):
+    """Реальный размер контекста загруженной модели (Ollama отдаёт его в /api/ps), если доступен."""
+    try:
+        with urllib.request.urlopen(OLLAMA_URL + "/api/ps", timeout=2) as r:
+            for m in json.load(r).get("models") or []:
+                if model in (m.get("name"), m.get("model")):
+                    value = m.get("context_length")
+                    return int(value) if value else None
+    except Exception:
+        pass
+    return None
+
+
+# ---------- запуск с запросом прав администратора (Windows) ----------
+def run_elevated(path, args, on_tick=None, timeout=600):
+    """Запускает программу с запросом прав Windows (UAC) и ждёт её завершения. Возвращает код выхода."""
+    if os.name != "nt":
+        return subprocess.run([path] + args.split(), cwd=HOME).returncode
+    import ctypes
+    from ctypes import wintypes
+
+    class SHELLEXECUTEINFOW(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("fMask", ctypes.c_ulong), ("hwnd", wintypes.HWND),
+                    ("lpVerb", wintypes.LPCWSTR), ("lpFile", wintypes.LPCWSTR),
+                    ("lpParameters", wintypes.LPCWSTR), ("lpDirectory", wintypes.LPCWSTR),
+                    ("nShow", ctypes.c_int), ("hInstApp", wintypes.HINSTANCE), ("lpIDList", ctypes.c_void_p),
+                    ("lpClass", wintypes.LPCWSTR), ("hkeyClass", wintypes.HKEY), ("dwHotKey", wintypes.DWORD),
+                    ("hIconOrMonitor", wintypes.HANDLE), ("hProcess", wintypes.HANDLE)]
+
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    shell32.ShellExecuteExW.argtypes = [ctypes.POINTER(SHELLEXECUTEINFOW)]
+    shell32.ShellExecuteExW.restype = wintypes.BOOL
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    info = SHELLEXECUTEINFOW()
+    info.cbSize = ctypes.sizeof(info)
+    info.fMask = 0x40                       # SEE_MASK_NOCLOSEPROCESS: нужен дескриптор процесса
+    info.lpVerb = "runas"                   # запрос прав администратора
+    info.lpFile = path
+    info.lpParameters = args
+    info.lpDirectory = HOME
+    info.nShow = 0                          # SW_HIDE
+    if not shell32.ShellExecuteExW(ctypes.byref(info)):
+        if ctypes.get_last_error() == 1223:
+            raise RuntimeError("вы отклонили запрос Windows на установку компонента")
+        raise OSError(f"не удалось запустить установщик (ошибка Windows {ctypes.get_last_error()})")
+    handle = info.hProcess
+    started = time.time()
+    try:
+        while kernel32.WaitForSingleObject(handle, 2000) != 0:     # 0 = процесс завершился
+            elapsed = int(time.time() - started)
+            if on_tick:
+                on_tick(elapsed)
+            if elapsed > timeout:
+                kernel32.TerminateProcess(handle, 1)
+                raise RuntimeError("установка заняла слишком много времени")
+        code = wintypes.DWORD()
+        kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+        return int(code.value)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+# ---------- обновления программы ----------
+def drive_file_id(url):
+    m = re.search(r"/file/d/([\w-]+)", url) or re.search(r"[?&]id=([\w-]+)", url)
+    return m.group(1) if m else None
+
+
+def direct_url(url):
+    """Ссылку на Google Диск превращаем в прямую ссылку на скачивание."""
+    if "drive.google.com" in url or "docs.google.com" in url:
+        file_id = drive_file_id(url)
+        if file_id:
+            return f"https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t"
+    return url
+
+
+def version_tuple(value):
+    return tuple(int(x) for x in re.findall(r"\d+", str(value))[:4]) or (0,)
+
+
+def fetch_manifest():
+    if not UPDATE_MANIFEST_URL:
+        raise RuntimeError("адрес обновлений не задан")
+    req = urllib.request.Request(direct_url(UPDATE_MANIFEST_URL), headers={"User-Agent": "KernelAI"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        raw = r.read(200_000).decode("utf-8-sig", errors="replace")
+    if raw.lstrip().startswith("<"):
+        raise RuntimeError("Google Диск вернул страницу вместо файла. Проверьте, что у файла стоит доступ "
+                           "«Все, у кого есть ссылка».")
+    data = json.loads(raw)
+    if not data.get("version") or not data.get("url"):
+        raise RuntimeError("в файле обновления нет версии или ссылки")
+    return data
+
+
+def check_for_update():
+    """Возвращает данные об обновлении, если вышла версия новее текущей, иначе None."""
+    data = fetch_manifest()
+    return data if version_tuple(data["version"]) > version_tuple(APP_VERSION) else None
+
+
+def update_dir():
+    path = os.path.join(tempfile.gettempdir(), "AIModelStoreUpdate")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def _is_exe(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read(2) == b"MZ" and os.path.getsize(path) > 1_000_000
+    except OSError:
+        return False
+
+
+def download_update(info, progress=None):
+    """Скачивает новый .exe, проверяет его и возвращает путь к файлу."""
+    dest = os.path.join(update_dir(), "Kernel_AI_new.exe")
+    if os.path.exists(dest):
+        os.remove(dest)
+    download_to(direct_url(info["url"]), dest, progress)
+    if not _is_exe(dest):
+        # Google мог прислать страницу с предупреждением: достаём из неё подтверждение и пробуем ещё раз
+        with open(dest, "rb") as f:
+            page = f.read(300_000).decode("utf-8", errors="replace")
+        file_id = drive_file_id(info["url"])
+        token = re.search(r"confirm=([\w-]+)", page)
+        uuid = re.search(r'name="uuid"\s+value="([^"]+)"', page)
+        if file_id and token:
+            retry = (f"https://drive.usercontent.google.com/download?id={file_id}&export=download"
+                     f"&confirm={token.group(1)}" + (f"&uuid={uuid.group(1)}" if uuid else ""))
+            os.remove(dest)
+            download_to(retry, dest, progress)
+        if not _is_exe(dest):
+            raise RuntimeError("вместо программы скачалась посторонняя страница. Проверьте ссылку и доступ "
+                               "«Все, у кого есть ссылка».")
+    expected = (info.get("sha256") or "").strip().lower()
+    if expected:
+        import hashlib
+        digest = hashlib.sha256()
+        with open(dest, "rb") as f:
+            for block in iter(lambda: f.read(1 << 20), b""):
+                digest.update(block)
+        if digest.hexdigest() != expected:
+            os.remove(dest)
+            raise RuntimeError("файл обновления повреждён или подменён (не совпала контрольная сумма)")
+    return dest
+
+
+def apply_update_mode(old_path, parent_pid):
+    """Режим «--apply-update»: новая версия подменяет старую, после того как та закрылась, и запускает её."""
+    try:
+        if os.name == "nt":
+            import ctypes
+            handle = ctypes.windll.kernel32.OpenProcess(0x00100000, False, int(parent_pid))   # SYNCHRONIZE
+            if handle:
+                ctypes.windll.kernel32.WaitForSingleObject(handle, 30000)
+                ctypes.windll.kernel32.CloseHandle(handle)
+        last_error = None
+        for _ in range(80):
+            try:
+                tmp = old_path + ".new"
+                shutil.copyfile(sys.executable, tmp)
+                os.replace(tmp, old_path)
+                last_error = None
+                break
+            except OSError as e:
+                last_error = e
+                time.sleep(0.5)
+        if last_error is not None:
+            raise last_error
+        subprocess.Popen([old_path], cwd=os.path.dirname(old_path), creationflags=DETACHED, close_fds=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as e:
+        log_error("применение обновления", e)
+        try:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(
+                0, "Не удалось установить обновление: " + str(e) + "\nСкачайте новую версию вручную.",
+                "Kernel AI", 0x10)
+        except Exception:
+            pass
+
+
+CONTEXT_HELP_TEXT = (
+    "Контекст: сколько вашего разговора модель «держит в голове» прямо сейчас.\n\n"
+    "Это не лимит программы и не ограничение для вас, а размер рабочей памяти самой модели. "
+    "Индикатор показывает, какая часть уже занята вашими сообщениями, её ответами и прикреплёнными файлами.\n\n"
+    "Когда индикатор почти заполнен, самые старые сообщения перестают учитываться, и модель начинает "
+    "«забывать» начало разговора.\n\n"
+    "Что делать: начать новый чат или увеличить значение в Настройки → «Длина контекста». "
+    "Чем оно больше, тем дольше модель помнит, но тем больше нужно оперативной памяти и тем медленнее ответы.\n\n"
+    "Числа приблизительные."
+)
+
+
+
+
+def ensure_vc_redist(progress=None, status=None):
+    """
+    Ставит Microsoft Visual C++ Redistributable (x64) тихо.
+    Нужен whisper.cpp и некоторым другим нативным программам на «чистой» Windows.
+    status(msg) — человекочитаемые этапы (скачивание / установка / ожидание).
+    """
+    def say(msg):
+        if status:
+            try:
+                status(msg)
+            except Exception:
+                pass
+
+    if vc_redist_installed_hint() or os.path.exists(vc_redist_marker()):
+        return False   # уже есть, ничего не делали
+
+    folder = os.path.join(data_dir(), "downloads")
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, "vc_redist.x64.exe")
+
+    if not (os.path.exists(path) and os.path.getsize(path) > 1_000_000):
+        say("Скачиваю Visual C++ Redistributable (~20–40 МБ). Это разовый шаг...")
+        last = [0.0]
+
+        def hooked(done, total):
+            if progress:
+                progress(done, total)
+            now = time.time()
+            if total > 0 and now - last[0] >= 0.5:
+                last[0] = now
+                pct = int(done * 100 / total)
+                say(f"Скачиваю Visual C++: {pct}% ({done / 2**20:.0f} из {total / 2**20:.0f} МБ)")
+
+        download_to(VC_REDIST_URL, path, hooked)
+        say("Скачивание Visual C++ завершено.")
+
+    say("Устанавливаю Visual C++. Обычно 1–3 минуты, иногда до 5. "
+        "Индикатор может не двигаться — установщик Windows работает в фоне, это нормально...")
+    # Установщик требует прав администратора: запускаем через запрос Windows (UAC)
+    def tick(elapsed):
+        if elapsed < 30:
+            say(f"Устанавливаю Visual C++... ({elapsed} с). Идёт установка компонента Windows.")
+        elif elapsed < 90:
+            say(f"Устанавливаю Visual C++... ({elapsed} с). Ещё чуть-чуть, не закрывайте программу.")
+        else:
+            say(f"Устанавливаю Visual C++... ({elapsed} с). Долго, но так бывает на чистой системе.")
+
+    say("Сейчас Windows попросит разрешение на установку компонента: нажмите «Да».")
+    rc = run_elevated(path, "/install /quiet /norestart", tick)
+
+    # Код 0 = ок, 1638 = уже установлена более новая, 3010 = нужен перезапуск
+    if rc not in (0, 1638, 3010):
+        raise RuntimeError(
+            f"не удалось установить Visual C++ Redistributable (код {rc}). "
+            "Скачайте «VC++ Redistributable x64» с сайта Microsoft и установите вручную.")
+    say("Visual C++ установлен." + (
+        " Может понадобиться перезапуск программы." if rc == 3010 else ""))
+    try:
+        with open(vc_redist_marker(), "w", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S"))
+    except Exception:
+        pass
+    return True
+
+
+def is_vc_missing_error(returncode):
+    return returncode in _VC_MISSING_CODES
+
+
+def transcribe_wav(wav_path, size, lang):
+    exe = find_whisper_exe()
+    if not exe:
+        raise RuntimeError("не установлен движок распознавания речи")
+    out_base = wav_path[:-4]
+    threads = max(2, min(8, (os.cpu_count() or 4) // 2))
+    cmd = [exe, "-m", whisper_model_path(size), "-f", wav_path, "-l", lang,
+           "-nt", "-otxt", "-of", out_base, "-t", str(threads)]
+    result = subprocess.run(cmd, capture_output=True, creationflags=NO_WINDOW,
+                            cwd=os.path.dirname(exe), timeout=900)
+    txt = out_base + ".txt"
+    if not os.path.exists(txt):
+        if is_vc_missing_error(result.returncode):
+            raise RuntimeError("VC_REDIST_MISSING")
+        tail = (result.stderr or b"").decode("utf-8", errors="replace").strip().splitlines()[-1:]
+        raise RuntimeError("распознавание не удалось" + (f" ({tail[0][:120]})" if tail else f" (код {result.returncode})"))
+    with open(txt, encoding="utf-8", errors="replace") as f:
+        return clean_transcript(f.read())
+
+
+# ---------- настройки памяти и ответов ----------
+KEEP_ALIVE_OPTIONS = {
+    "5 минут (по умолчанию)": "5m",
+    "15 минут": "15m",
+    "1 час": "1h",
+    "Пока открыта программа": -1,
+    "Выгружать сразу после ответа": 0,
+}
+CTX_OPTIONS = {
+    "Авто (по умолчанию)": 0,
+    "8 192": 8192,
+    "16 384": 16384,
+    "32 768": 32768,
+    "65 536": 65536,
+    "131 072": 131072,
+    "262 144": 262144,
+}
+CREATIVITY = {"Точнее": 0.3, "Сбалансированно": None, "Креативнее": 1.0}
+
+
+def unload_all():
+    """Выгружаем из памяти все загруженные модели. Возвращает, сколько выгрузили."""
+    count = 0
+    try:
+        with urllib.request.urlopen(OLLAMA_URL + "/api/ps", timeout=2) as r:
+            models = json.load(r).get("models") or []
+        for m in models:
+            name = m.get("name") or m.get("model")
+            req = urllib.request.Request(
+                OLLAMA_URL + "/api/generate",
+                data=json.dumps({"model": name, "keep_alive": 0}).encode("utf-8"),
+                headers={"Content-Type": "application/json"})
+            urllib.request.urlopen(req, timeout=10).close()
+            count += 1
+    except Exception:
+        pass
+    return count
+
+
+def friendly_error(text):
+    low = text.lower()
+    if "image" in low or "vision" in low or "multimodal" in low:
+        return "эта модель не умеет работать с картинками. Выберите модель с поддержкой изображений."
+    return text
+
+
+# ---------- журнал ошибок ----------
+LOG = logging.getLogger("aistore")
+
+
+def log_dir():
+    path = os.path.join(data_dir(), "logs")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def setup_logging():
+    """Пишем журнал в файл. Тексты ваших чатов в журнал не попадают, только технические сообщения."""
+    try:
+        handler = logging.handlers.RotatingFileHandler(
+            os.path.join(log_dir(), "app.log"), maxBytes=300_000, backupCount=2, encoding="utf-8")
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        LOG.setLevel(logging.INFO)
+        LOG.addHandler(handler)
+        LOG.info("Запуск: версия %s, %s, Python %s", APP_VERSION, platform.platform(), platform.python_version())
+        sys.excepthook = lambda t, v, tb: LOG.error("Необработанная ошибка", exc_info=(t, v, tb))
+        threading.excepthook = lambda a: LOG.error("Ошибка в потоке", exc_info=(a.exc_type, a.exc_value, a.exc_traceback))
+    except Exception:
+        pass
+
+
+def log_error(where, exc):
+    try:
+        LOG.error("%s: %r", where, exc, exc_info=exc if isinstance(exc, BaseException) else None)
+    except Exception:
+        pass
+
+
+# ---------- «Повторить ответ» с пожеланием ----------
+REGEN_OPTIONS = [
+    ("Другой вариант", "other"),
+    ("Подробнее", "detailed"),
+    ("Короче", "short"),
+    ("Проще", "simple"),
+    ("Точнее, без выдумок", "precise"),
+    ("Креативнее", "creative"),
+    ("Свои пожелания...", "custom"),
+]
+REGEN_TEXT = {
+    "other": "Дай другой вариант ответа на мой последний запрос: сделай иначе, чем в предыдущем ответе.",
+    "detailed": "Перепиши ответ подробнее: добавь детали, примеры и пояснения.",
+    "short": "Перепиши ответ короче: оставь только самое главное.",
+    "simple": "Перепиши ответ проще: понятным языком, без сложных терминов.",
+    "precise": "Перепиши ответ точнее и серьёзнее: только проверенные факты, без выдумок. "
+               "Если в чём-то не уверен, так и скажи.",
+    "creative": "Перепиши ответ креативнее: смелее, оригинальнее, с нестандартными идеями.",
+}
+REGEN_TEMP = {"precise": 0.2, "creative": 1.1}
+
+
+# ---------- озвучивание ответов (Piper, работает офлайн) ----------
+TTS_VOICES = {
+    "Денис (мужской)": "denis",
+    "Руслан (мужской)": "ruslan",
+    "Дмитрий (мужской)": "dmitri",
+    "Ирина (женский)": "irina",
+}
+TTS_DEFAULT_VOICE = "Денис (мужской)"
+TTS_ENGINE_URL = "https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_windows_amd64.zip"
+TTS_VOICE_URL = "https://huggingface.co/rhasspy/piper-voices/resolve/main/ru/ru_RU/{v}/medium/ru_RU-{v}-medium.onnx"
+
+
+def tts_dir():
+    for base in (os.path.join(os.environ.get("ProgramData", r"C:\ProgramData"), "AIModelStore", "tts"),
+                 os.path.join(os.environ.get("PUBLIC", r"C:\Users\Public"), "AIModelStore", "tts")):
+        try:
+            os.makedirs(base, exist_ok=True)
+            probe = os.path.join(base, ".test")
+            with open(probe, "w") as f:
+                f.write("1")
+            os.remove(probe)
+            return base
+        except Exception:
+            continue
+    path = os.path.join(data_dir(), "tts")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def find_piper_exe():
+    for root, _, files in os.walk(os.path.join(tts_dir(), "engine")):
+        if "piper.exe" in files:
+            return os.path.join(root, "piper.exe")
+    return None
+
+
+def tts_voice_path(voice):
+    return os.path.join(tts_dir(), "voices", f"ru_RU-{voice}-medium.onnx")
+
+
+def tts_ready(voice):
+    path = tts_voice_path(voice)
+    return (bool(find_piper_exe()) and os.path.exists(path) and os.path.getsize(path) > 10 * 2**20
+            and os.path.exists(path + ".json"))
+
+
+def install_tts(voice, progress_for):
+    import zipfile
+    if not find_piper_exe():
+        zpath = os.path.join(tts_dir(), "engine.zip")
+        download_first([TTS_ENGINE_URL], zpath, progress_for("Скачиваю движок озвучивания"))
+        engine = os.path.join(tts_dir(), "engine")
+        shutil.rmtree(engine, ignore_errors=True)
+        with zipfile.ZipFile(zpath) as z:
+            z.extractall(engine)
+        os.remove(zpath)
+        if not find_piper_exe():
+            raise RuntimeError("в загруженном архиве нет программы озвучивания")
+    os.makedirs(os.path.join(tts_dir(), "voices"), exist_ok=True)
+    onnx = tts_voice_path(voice)
+    url = TTS_VOICE_URL.format(v=voice)
+    if not (os.path.exists(onnx) and os.path.getsize(onnx) > 10 * 2**20):
+        download_first([url], onnx, progress_for("Скачиваю голос"))
+    if not os.path.exists(onnx + ".json"):
+        download_first([url + ".json"], onnx + ".json")
+
+
+def tts_clean_text(text):
+    """Готовим ответ к чтению вслух: без кода, ссылок, разметки и смайликов."""
+    text = re.sub(r"```.*?```", "\n Здесь приведён код. \n", text, flags=re.S)
+    text = re.sub(r"```.*", "\n Здесь приведён код. ", text, flags=re.S)
+    text = clean_markdown(text)
+    text = re.sub(r"https?://\S+", " ссылка ", text)
+    lines = []
+    for line in text.split("\n"):
+        line = re.sub(r"[^\w\s.,!?;:()\-—«»\"'%+/=№]", " ", line).strip()
+        if line:
+            lines.append(line if line[-1] in ".!?…:;" else line + ".")
+    return re.sub(r"\s+", " ", " ".join(lines)).strip()
+
+
+def split_for_tts(text, limit=260):
+    """Режем текст на куски, чтобы озвучка начиналась сразу, а не после обработки всего ответа."""
+    chunks, cur = [], ""
+    for sentence in re.split(r"(?<=[.!?…])\s+", text):
+        if cur and len(cur) + len(sentence) + 1 > limit:
+            chunks.append(cur)
+            cur = sentence
+        else:
+            cur = (cur + " " + sentence).strip()
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def fix_voice_config(voice):
+    """Старый движок Piper не принимает «фонемы» из нескольких символов. Убираем такие записи из конфигурации голоса."""
+    import unicodedata
+    path = tts_voice_path(voice) + ".json"
+    with open(path, encoding="utf-8") as f:
+        cfg = json.load(f)
+    changed = False
+    for section in ("phoneme_id_map", "phoneme_map"):
+        table = cfg.get(section)
+        if not isinstance(table, dict):
+            continue
+        for key in list(table.keys()):
+            if len(key) != 1:
+                value = table.pop(key)
+                changed = True
+                norm = unicodedata.normalize("NFC", key)
+                if len(norm) == 1 and norm not in table:
+                    table[norm] = value
+    if changed:
+        if not os.path.exists(path + ".orig"):
+            shutil.copy(path, path + ".orig")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False)
+    return changed
+
+
+def synth_piper(text, voice, out_wav, _retry=True, holder=None):
+    exe = find_piper_exe()
+    if not exe:
+        raise RuntimeError("не установлен движок озвучивания")
+    p = subprocess.Popen([exe, "--model", tts_voice_path(voice), "--output_file", out_wav],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         creationflags=NO_WINDOW, cwd=os.path.dirname(exe))
+    if holder is not None:
+        holder["p"] = p                      # чтобы остановить озвучку можно было мгновенно
+    try:
+        _, err_bytes = p.communicate(input=text.encode("utf-8"), timeout=300)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        raise RuntimeError("озвучивание заняло слишком много времени")
+    if not (os.path.exists(out_wav) and os.path.getsize(out_wav) > 44):
+        err = (err_bytes or b"").decode("utf-8", errors="replace")
+        if "single codepoint" in err and _retry:
+            if fix_voice_config(voice):
+                return synth_piper(text, voice, out_wav, _retry=False, holder=holder)
+            raise RuntimeError("этот голос не подходит к установленному движку озвучивания. "
+                               "Выберите другой голос в Настройках (например, Руслан или Ирина)")
+        tail = err.strip().splitlines()[-1:]
+        raise RuntimeError("озвучивание не удалось" + (f" ({tail[0][:120]})" if tail else f" (код {p.returncode})"))
+
+
+# ---------- экспорт и поиск по чатам ----------
+def export_chat_text(chat):
+    lines = [f'# {chat.get("title", "Чат")}', "",
+             time.strftime("%d.%m.%Y %H:%M", time.localtime(chat.get("updated", 0))), ""]
+    for m in chat.get("messages", []):
+        lines += [f'**{"Вы" if m["role"] == "user" else "Модель"}:**', ""]
+        if m.get("image_names"):
+            lines += ["(картинки: " + ", ".join(m["image_names"]) + ")", ""]
+        if m.get("files"):
+            lines += ["(файлы: " + ", ".join(f.get("name", "?") for f in m["files"]) + ")", ""]
+        lines += [m.get("content") or "", ""]
+    return "\n".join(lines)
+
+
+def chat_matches(chat, query):
+    q = query.lower()
+    return q in chat.get("title", "").lower() or any(q in m.get("content", "").lower()
+                                                     for m in chat.get("messages", []))
+
+
+SUGGESTIONS = [
+    ("Написать код", "Напиши код, который:"),
+    ("Перевести текст", "Переведи с английского на русский:"),
+    ("Улучшить текст", "Перепиши этот текст, чтобы он звучал лучше:"),
+    ("Краткое содержание", "Сделай краткое содержание этого текста:"),
+]
+
+
+def parse_blocks(text):
+    """Разбираем ответ на заголовки, пункты списков, абзацы и разделители."""
+    blocks, para = [], []
+
+    def flush():
+        if para:
+            blocks.append(("p", "\n".join(para)))
+            para.clear()
+
+    for line in text.split("\n"):
+        if not line.strip():
+            flush()
+            continue
+        head = re.match(r"^\s{0,3}(#{1,6})\s+(.*)$", line)
+        bold_line = re.fullmatch(r"\s*\*\*(.+?)\*\*:?\s*", line)
+        item = re.match(r"^(\s*)([-*+]|\d+[.)])\s+(.*)$", line)
+        if re.fullmatch(r"\s*([-*_])\1{2,}\s*", line):
+            flush()
+            blocks.append(("hr",))
+        elif head:
+            flush()
+            blocks.append(("h", len(head.group(1)), head.group(2).strip()))
+        elif bold_line:
+            flush()
+            blocks.append(("h", 3, bold_line.group(1).strip()))
+        elif item:
+            flush()
+            blocks.append(("li", len(item.group(1)), item.group(2), item.group(3)))
+        else:
+            para.append(line)
+    flush()
+    return blocks
+
+
+def inline_segments(text):
+    """Делим строку на куски: обычный, **жирный**, `код`."""
+    segs = []
+    for part in re.split(r"(\*\*.+?\*\*|`[^`\n]+`)", text):
+        if not part:
+            continue
+        if part.startswith("**") and part.endswith("**") and len(part) > 4:
+            segs.append((part[2:-2], "bold"))
+        elif part.startswith("`") and part.endswith("`") and len(part) > 2:
+            segs.append((part[1:-1], "code"))
+        else:
+            segs.append((part, ""))
+    return segs
+
+
+def model_loaded(model):
+    """True, если модель уже в памяти Ollama; False, если ещё нет; None, если не удалось узнать."""
+    try:
+        with urllib.request.urlopen(OLLAMA_URL + "/api/ps", timeout=1.5) as r:
+            data = json.load(r)
+        for m in data.get("models") or []:
+            if model in (m.get("name"), m.get("model")):
+                return True
+        return False
+    except Exception:
+        return None
+
+
+def clean_markdown(text):
+    """Убираем служебные символы разметки (**, #, `), чтобы текст не пестрел звёздочками."""
+    lines = []
+    for line in text.split("\n"):
+        line = re.sub(r"^\s{0,3}#{1,6}\s+", "", line)
+        line = re.sub(r"^(\s*)[-*+]\s+", r"\1• ", line)
+        lines.append(line)
+    t = "\n".join(lines)
+    t = re.sub(r"\*\*(.+?)\*\*", r"\1", t)
+    t = re.sub(r"__(.+?)__", r"\1", t)
+    t = re.sub(r"`([^`\n]+)`", r"\1", t)
+    return t
+
+
+def fmt_eta(seconds):
+    seconds = int(seconds)
+    if seconds < 60:
+        return f"{seconds} с"
+    if seconds < 3600:
+        return f"{seconds // 60} мин {seconds % 60:02d} с"
+    return f"{seconds // 3600} ч {(seconds % 3600) // 60:02d} мин"
+
+
+STATUS_TEXT = {
+    "pulling manifest": "Подготовка...",
+    "verifying sha256 digest": "Проверка файлов...",
+    "writing manifest": "Завершение...",
+    "removing any unused layers": "Завершение...",
+    "success": "Готово",
+}
+
+
+def read_model_place():
+    """Где лежит вес модели: GPU / CPU / оба (по size_vram из Ollama)."""
+    try:
+        with urllib.request.urlopen(OLLAMA_URL + "/api/ps", timeout=1.5) as r:
+            data = json.load(r)
+        models = data.get("models") or []
+        if not models:
+            return {"model": "Модель: не загружена"}
+        size = models[0].get("size") or 0
+        vram = models[0].get("size_vram") or 0
+        if size <= 0:
+            return {}
+        ratio = vram / size
+        if ratio >= 0.75:
+            text = "Модель работает на видеокарте"
+        elif ratio >= 0.08:
+            text = "Модель работает на видеокарте и процессоре"
+        else:
+            text = "Модель работает на процессоре и ОЗУ"
+        return {"model": text}
+    except Exception:
+        return {}
+
+
+def read_model_status(generating=False):
+    """В покое — где лежит модель. Во время ответа — куда сейчас идёт нагрузка (ГПУ %)."""
+    base = read_model_place()
+    if not generating:
+        return base
+    if not base:
+        return {}
+    pct = 0
+    try:
+        info = read_gpu()
+        raw = str(info.get("gpu_load") or "0").replace("%", "").strip()
+        pct = int(float(raw))
+    except Exception:
+        pct = 0
+    if pct >= 35:
+        return {"model": "Сейчас считает на видеокарте"}
+    if pct <= 12:
+        return {"model": "Сейчас считает на процессоре"}
+    return {"model": "Сейчас считает на видеокарте и процессоре"}
+
+
+def find_ollama():
+    path = shutil.which("ollama")
+    if path:
+        return path
+    local = os.environ.get("LOCALAPPDATA", "")
+    candidate = os.path.join(local, "Programs", "Ollama", "ollama.exe")
+    return candidate if os.path.exists(candidate) else None
+
+
+def is_running():
+    try:
+        urllib.request.urlopen(OLLAMA_URL + "/api/tags", timeout=2)
+        return True
+    except Exception:
+        return False
+
+
+def start_ollama():
+    """Start the Ollama server silently and at most once; never open a console window."""
+    global _OLLAMA_PROCESS
+    exe = find_ollama()
+    if not exe:
+        return False
+
+    with _OLLAMA_START_LOCK:
+        if is_running():
+            return True
+
+        # Reuse an already-started child while it is still initializing.
+        if _OLLAMA_PROCESS is not None and _OLLAMA_PROCESS.poll() is None:
+            process = _OLLAMA_PROCESS
+        else:
+            startupinfo = None
+            creationflags = NO_WINDOW
+            if os.name == "nt":
+                startupinfo = subprocess.STARTUPINFO()
+                startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                startupinfo.wShowWindow = subprocess.SW_HIDE
+            process = subprocess.Popen(
+                [exe, "serve"],
+                cwd=HOME,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                creationflags=creationflags,
+                startupinfo=startupinfo,
+            )
+            _OLLAMA_PROCESS = process
+
+        for _ in range(30):
+            if is_running():
+                return True
+            if process.poll() is not None:
+                _OLLAMA_PROCESS = None
+                return False
+            time.sleep(0.5)
+        return is_running()
+
+
+def installed_models():
+    with urllib.request.urlopen(OLLAMA_URL + "/api/tags", timeout=5) as r:
+        data = json.load(r)
+    return {m["name"] for m in data.get("models", [])}
+
+
+# ---------- мониторинг системы ----------
+
+# (ключ, полное название, короткое название для боковой панели)
+METRICS = [
+    ("cpu_load", "Нагрузка процессора", "ЦП"),
+    ("gpu_load", "Нагрузка видеокарты", "ГПУ"),
+    ("ram", "Загруженность оперативной памяти", "ОЗУ"),
+    ("model", "Где работает модель", "Модель"),
+]
+DEFAULT_METRICS = ["cpu_load", "gpu_load", "ram", "model"]
+
+
+def read_gpu():
+    """Нагрузка видеокарты NVIDIA через nvidia-smi (ставится вместе с драйвером)."""
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=3, creationflags=NO_WINDOW, cwd=HOME)
+        if out.returncode != 0:
+            return {}
+        load = float(out.stdout.strip().splitlines()[0])
+        return {"gpu_load": f"{load:.0f}%"}
+    except Exception:
+        return {}

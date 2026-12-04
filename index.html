@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kernel AI</title>
+  <style id="critical-dark">html,body{margin:0;background:#101116;color:#f2f3f6;height:100%}</style>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body class="native-frame">
+  <div id="layoutProbe" style="position:fixed;top:8px;right:12px;z-index:99999;background:#d94350;color:#fff;font:12px/1.2 Consolas,monospace;padding:6px 10px;border-radius:8px;pointer-events:none">UI…</div>
+  <div class="windowbar" style="display:none!important;height:0;overflow:hidden">
+    <div class="windowbar-drag pywebview-drag-region" id="windowDragRegion">
+      <span class="windowbar-mark">K</span>
+      <span class="windowbar-title">Kernel AI</span>
+    </div>
+    <div class="window-controls">
+      <button class="window-control" id="windowMinimize" title="Свернуть" aria-label="Свернуть">&#8212;</button>
+      <button class="window-control maximize-control" id="windowMaximize" title="Развернуть" aria-label="Развернуть">&#9633;</button>
+      <button class="window-control window-close" id="windowClose" title="Закрыть" aria-label="Закрыть">&#10005;</button>
+    </div>
+  </div>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand"><div class="brand-mark">K</div><div><b>Kernel AI</b></div></div>
+      <div class="sidebar-top-actions">
+        <button class="new-chat" id="newChat">＋ <span>Новый чат</span></button>
+        <button class="sidebar-collapse-btn" id="sidebarCollapse" title="Скрыть список чатов" aria-label="Свернуть боковую панель">⟨</button>
+      </div>
+      <div class="sidebar-chats">
+        <div class="sidebar-chats-heading"><span>ВАШИ ЧАТЫ</span><span id="sidebarChatCount">0</span></div>
+        <div class="sidebar-chat-list" id="sidebarChatList"><div class="sidebar-empty">Здесь появятся ваши разговоры</div></div>
+      </div>
+      <div class="side-section" id="monitorSection" hidden>
+        <div class="side-label">МОНИТОРИНГ</div>
+        <div class="metric-card"><div><span>ЦП</span><b id="metricCpu">—</b></div><div class="meter"><i id="barCpu"></i></div></div>
+        <div class="metric-card"><div><span>ГПУ</span><b id="metricGpu">—</b></div><div class="meter"><i id="barGpu"></i></div></div>
+        <div class="metric-card"><div><span>ОЗУ</span><b id="metricRam">—</b></div><div class="meter"><i id="barRam"></i></div></div>
+        <div class="model-location" id="metricModel">Модель: проверка…</div>
+      </div>
+      <div class="sidebar-bottom">
+        <div class="connection"><i id="connectionDot"></i><span id="connectionText">Подключение к Ollama…</span></div>
+        <div class="profile-menu-wrap">
+          <div class="profile-card"><span class="avatar">K</span><span><b>Kernel AI</b><small>Локальный помощник</small></span></div>
+          <button class="menu-dots" id="navMenuToggle" title="Меню" aria-label="Открыть меню разделов" aria-haspopup="true" aria-expanded="false">•••</button>
+          <div class="nav-menu" id="navMenu" hidden>
+            <button class="nav-item active" data-view="chat"><span>◫</span> Чат</button>
+            <button class="nav-item" data-view="models"><span>▦</span> Модели</button>
+            <button class="nav-item" data-view="history"><span>◷</span> История</button>
+            <button class="nav-item" data-view="settings"><span>⚙</span> Настройки</button>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="crumb"><span id="pageTitle">Чат</span><span class="crumb-muted" id="pageSubtitle">Ваш локальный AI-помощник</span></div>
+        <div class="top-actions">
+          <label class="model-select-wrap"><span class="model-pulse"></span><select id="modelSelect" aria-label="Выбрать модель"><option>Загрузка моделей…</option></select><span class="chevron">⌄</span></label>
+          <button class="icon-button" id="themeToggle" title="Переключить тему">◐</button>
+        </div>
+      </header>
+
+      <section class="view active" id="view-chat">
+        <div class="chat-scroll" id="chatScroll">
+          <div class="welcome" id="welcome">
+            <div class="welcome-orb"><span>K</span><i></i></div>
+            <div class="eyebrow">ВАШ ЛОКАЛЬНЫЙ AI</div>
+            <h1>О чём поговорим<br><em>сегодня?</em></h1>
+            <p>Ваши модели. Ваши данные. Ваш компьютер.</p>
+            <div class="suggestions">
+              <button data-prompt="Объясни сложную тему простыми словами">✳ <span><b>Объяснить тему</b><small>Разобраться в сложном</small></span></button>
+              <button data-prompt="Помоги написать и улучшить код">⌘ <span><b>Написать код</b><small>Идеи и разработка</small></span></button>
+              <button data-prompt="Сделай краткое содержание текста">≡ <span><b>Краткое содержание</b><small>Выделить главное</small></span></button>
+            </div>
+          </div>
+          <div class="messages" id="messages"></div>
+        </div>
+        <div class="composer-area">
+          <div class="attachments" id="attachments"></div>
+          <div class="composer">
+            <input id="fileInput" type="file" multiple hidden accept="image/*,.pdf,.docx,.txt,.py,.md,.json,.csv,.log,.html,.css,.js,.ts,.xml,.yaml,.yml,.toml,.ini,.sql,.sh,.bat">
+            <button class="tool-button" id="attachButton" title="Прикрепить файлы" aria-label="Прикрепить файлы"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></button>
+            <textarea id="promptInput" rows="1" placeholder="Напишите сообщение…"></textarea>
+            <button class="tool-button mic-button" id="micButton" title="Голосовой ввод" aria-label="Голосовой ввод"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/></svg></button>
+            <button class="send-button" id="sendButton" title="Отправить" aria-label="Отправить"><svg class="ico ico-fill" viewBox="0 0 24 24" aria-hidden="true"><path d="M2.01 21 23 12 2.01 3 2 10l15 2-15 2z"/></svg></button>
+          </div>
+          <div class="composer-meta"><span id="voiceNote">Enter — отправить · Shift + Enter — новая строка</span><span id="contextInfo">Локальная обработка</span></div>
+        </div>
+      </section>
+
+      <section class="view" id="view-models">
+        <div class="page-content"><div class="page-heading"><div><div class="eyebrow">OLLAMA LIBRARY</div><h1>Модели</h1><p>Управляйте моделями, установленными на вашем компьютере.</p></div><div style="display:flex;gap:8px"><button class="secondary-button" id="installOllama" hidden>Установить Ollama</button><button class="secondary-button" id="refreshModels">↻ Обновить</button></div></div><div class="model-grid" id="modelGrid"></div><div class="custom-model"><div><b>Установить другую модель</b><p>Имя из библиотеки Ollama, например <code>llama3.2:3b</code> — как в команде <code>ollama pull …</code></p></div><div class="custom-model-input"><input id="customModelName" placeholder="например, llama3.2:3b"><button class="primary-button" id="customPull">Установить</button></div></div></div>
+      </section>
+
+      <section class="view" id="view-history">
+        <div class="page-content"><div class="page-heading"><div><div class="eyebrow">YOUR CONVERSATIONS</div><h1>История</h1><p>Все ваши разговоры хранятся локально.</p></div></div><input class="search-input" id="historySearch" placeholder="⌕  Поиск по истории…"><div class="history-list" id="historyList"></div></div>
+      </section>
+
+      <section class="view" id="view-settings">
+        <div class="page-content settings-content">
+          <div class="page-heading"><div><h1>Настройки</h1><p>Изменения применяются сразу.</p></div></div>
+          <div class="settings-layout">
+            <nav class="settings-tabs" aria-label="Разделы настроек">
+              <button class="settings-tab active" data-tab="general"><span>◐</span>Основные</button>
+              <button class="settings-tab" data-tab="model"><span>▤</span>Модель</button>
+              <button class="settings-tab" data-tab="voice"><span>♩</span>Голос</button>
+              <button class="settings-tab" data-tab="about"><span>↻</span>О приложении</button>
+            </nav>
+            <div class="settings-panels">
+
+              <div class="settings-panel active" id="settings-general">
+                <section class="set-section">
+                  <h2>Внешний вид</h2>
+                  <div class="set-group">
+                    <div class="set-row">
+                      <div class="set-text"><h4>Тема</h4><p>Тёмная или светлая тема приложения.</p></div>
+                      <div class="set-control">
+                        <div class="seg" data-for="settingTheme"><button type="button" data-value="dark">Тёмная</button><button type="button" data-value="light">Светлая</button></div>
+                        <select id="settingTheme" hidden><option value="dark">Тёмная</option><option value="light">Светлая</option></select>
+                      </div>
+                    </div>
+                  </div>
+                </section>
+                <section class="set-section">
+                  <h2>Боковая панель</h2>
+                  <div class="set-group">
+                    <div class="set-row">
+                      <div class="set-text"><h4>Мониторинг системы</h4><p>Показывает нагрузку на компьютер в боковой панели. По умолчанию выключен.</p></div>
+                      <div class="set-control"><label class="switch"><input type="checkbox" id="settingMonitoring" aria-label="Мониторинг системы"><span></span></label></div>
+                    </div>
+                    <div class="metric-options is-disabled" id="metricOptions">
+                      <div class="set-row sub"><div class="set-text"><h4>Процессор</h4></div><div class="set-control"><label class="switch"><input type="checkbox" data-metric="cpu_load" checked aria-label="Процессор"><span></span></label></div></div>
+                      <div class="set-row sub"><div class="set-text"><h4>Видеокарта</h4></div><div class="set-control"><label class="switch"><input type="checkbox" data-metric="gpu_load" checked aria-label="Видеокарта"><span></span></label></div></div>
+                      <div class="set-row sub"><div class="set-text"><h4>Оперативная память</h4></div><div class="set-control"><label class="switch"><input type="checkbox" data-metric="ram" checked aria-label="Оперативная память"><span></span></label></div></div>
+                      <div class="set-row sub"><div class="set-text"><h4>Где работает модель</h4></div><div class="set-control"><label class="switch"><input type="checkbox" data-metric="model" checked aria-label="Где работает модель"><span></span></label></div></div>
+                    </div>
+                  </div>
+                </section>
+              </div>
+
+              <div class="settings-panel" id="settings-model">
+                <section class="set-section">
+                  <h2>Ответы</h2>
+                  <div class="set-group">
+                    <div class="set-row">
+                      <div class="set-text"><h4>Стиль ответов</h4><p>Баланс точности и креативности.</p></div>
+                      <div class="set-control">
+                        <div class="seg" data-for="settingCreativity"><button type="button" data-value="Точнее">Точнее</button><button type="button" data-value="Сбалансированно">Баланс</button><button type="button" data-value="Креативнее">Креативнее</button></div>
+                        <select id="settingCreativity" hidden><option>Точнее</option><option>Сбалансированно</option><option>Креативнее</option></select>
+                      </div>
+                    </div>
+                    <div class="set-row">
+                      <div class="set-text"><h4>Длина контекста</h4><p>Сколько текста модель удерживает в разговоре.</p></div>
+                      <div class="set-control"><select class="set-select" id="settingContext"><option>Авто (по умолчанию)</option><option>8 192</option><option>16 384</option><option>32 768</option><option>65 536</option><option>131 072</option><option>262 144</option></select></div>
+                    </div>
+                  </div>
+                </section>
+                <section class="set-section">
+                  <h2>Оперативная память</h2>
+                  <div class="set-group">
+                    <div class="set-row">
+                      <div class="set-text"><h4>Держать модель в памяти</h4><p>Как долго модель остаётся загруженной после ответа.</p></div>
+                      <div class="set-control"><select class="set-select" id="settingKeep"><option>5 минут (по умолчанию)</option><option>15 минут</option><option>1 час</option><option>Пока открыта программа</option><option>Выгружать сразу после ответа</option></select></div>
+                    </div>
+                    <div class="set-row">
+                      <div class="set-text"><h4>Освободить память</h4><p>Выгрузить все загруженные модели прямо сейчас.</p></div>
+                      <div class="set-control"><button class="set-button" id="freeMemory">Освободить</button></div>
+                    </div>
+                  </div>
+                </section>
+              </div>
+
+              <div class="settings-panel" id="settings-voice">
+                <section class="set-section">
+                  <h2>Голосовой ввод</h2>
+                  <div class="set-group">
+                    <div class="set-row">
+                      <div class="set-text"><h4>Качество распознавания</h4><p>Whisper распознаёт речь локально на вашем компьютере.</p></div>
+                      <div class="set-control"><select class="set-select" id="settingVoiceQuality"><option>Точнее (small, около 470 МБ)</option><option>Быстрее (base, около 140 МБ)</option></select></div>
+                    </div>
+                    <div class="set-row">
+                      <div class="set-text"><h4>Язык речи</h4></div>
+                      <div class="set-control"><select class="set-select" id="settingVoiceLang"><option>Русский</option><option>English</option><option>Авто</option></select></div>
+                    </div>
+                  </div>
+                  <p class="set-note" id="voiceReadyText"></p>
+                </section>
+                <section class="set-section">
+                  <h2>Озвучивание ответов</h2>
+                  <div class="set-group">
+                    <div class="set-row">
+                      <div class="set-text"><h4>Голос</h4><p>Piper читает ответы вслух локальным голосом.</p></div>
+                      <div class="set-control"><select class="set-select" id="settingTtsVoice"></select><button class="set-button" id="testVoice">Прослушать</button></div>
+                    </div>
+                  </div>
+                </section>
+              </div>
+
+              <div class="settings-panel" id="settings-about">
+                <section class="set-section">
+                  <h2>Обновления</h2>
+                  <div class="set-group">
+                    <div class="set-row">
+                      <div class="set-text"><h4>Версия <span id="appVersion">—</span></h4><p>Проверьте, есть ли новая версия Kernel AI.</p></div>
+                      <div class="set-control"><button class="set-button" id="checkUpdates">Проверить</button></div>
+                    </div>
+                    <div class="set-row">
+                      <div class="set-text"><h4>Проверять при запуске</h4></div>
+                      <div class="set-control"><label class="switch"><input type="checkbox" id="settingAutoUpdates" aria-label="Проверять обновления при запуске"><span></span></label></div>
+                    </div>
+                  </div>
+                  <p class="set-note" id="updateStatus"></p>
+                </section>
+                <section class="set-section">
+                  <h2>Журнал ошибок</h2>
+                  <div class="set-group">
+                    <div class="set-row">
+                      <div class="set-text"><h4>Технический журнал</h4><p>Только техническая информация, без текста ваших переписок.</p></div>
+                      <div class="set-control"><button class="set-button" id="copyLog">Скопировать</button><button class="set-button" id="openLog">Открыть папку</button></div>
+                    </div>
+                  </div>
+                </section>
+              </div>
+
+            </div>
+          </div>
+        </div>
+      </section>
+      <div class="toast" id="toast"></div>
+    </main>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>
