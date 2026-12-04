@@ -1,6 +1,6 @@
 {
   "version": "2.0.8",
-  "url": "https://github.com/kyrylopov/Kernels/releases/download/v1.13/Kernel_AI.exe",
-  "sha256": "40AFE893C4DF7F57C8D46B159680066367587D2E8036747ED850DE0E00C524FC",
-  "notes": "Полностью новый дизайн интерфейса, Автоматическая установка WebView2 если его нет в системе, Исправления ошибок и улучшение стабильности."
+  "url": "https://github.com/kyrylopov/Kernels/releases/download/v2.0.8/Kernel_AI.exe",
+  "sha256": "40afe893c4df7f57c8d46b159680066367587d2e8036747ed8500e0e00c524fc",
+  "notes": "Полностью новый дизайн интерфейса, автоматическая установка WebView2 если его нет в системе, исправления ошибок и улучшение стабильности."
 }
