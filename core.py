@@ -16,8 +16,6 @@ import sys
 import tempfile
 import threading
 import time
-import tkinter as tk
-import tkinter.font as tkfont
 import urllib.request
 import uuid
 import webbrowser
@@ -41,15 +39,32 @@ def setup_https():
     except Exception:
         pass
 
-OLLAMA_URL = "http://localhost:11434"
+OLLAMA_URL = "http://127.0.0.1:11434"
+
+def ollama_request(path, data=None, method=None, timeout=10, headers=None):
+    """Local Ollama call via 127.0.0.1, never through system proxy."""
+    url = OLLAMA_URL + path
+    hdrs = {"Content-Type": "application/json"}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    # Bypass system proxy for loopback
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return opener.open(req, timeout=timeout)
+
 OLLAMA_INSTALLER_URL = "https://ollama.com/download/OllamaSetup.exe"
 OLLAMA_SITE = "https://ollama.com/download"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 DETACHED = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 _OLLAMA_START_LOCK = threading.RLock()
 _OLLAMA_PROCESS = None
+_CHAT_LOAD_FAILED = False
+DOWNLOAD_TIMEOUT_SECONDS = 3600
+MAX_DOWNLOAD_BYTES = 5 * 2**30
+MAX_ARCHIVE_BYTES = 512 * 2**20
+MAX_CHAT_FILE_BYTES = 768 * 2**20
 HOME = os.path.expanduser("~")   # рабочая папка для внешних программ (не временная папка .exe)
-APP_VERSION = "2.0.8"
+APP_VERSION = "2.0.12"
 # Адрес latest.json на GitHub (raw). Программа сверяет version с APP_VERSION.
 UPDATE_MANIFEST_URL = "https://raw.githubusercontent.com/kyrylopov/Kernels/main/latest.json"
 
@@ -106,24 +121,74 @@ def load_settings():
 
 
 def save_settings(data):
+    """Persist settings atomically and report whether the write succeeded."""
+    path = settings_path()
+    tmp = path + ".tmp"
     try:
-        with open(settings_path(), "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False)
-    except Exception:
-        pass
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        return True
+    except Exception as exc:
+        log_error("save settings", exc)
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        return False
 
 
 def load_chats():
+    global _CHAT_LOAD_FAILED
+    path = chats_path()
+    _CHAT_LOAD_FAILED = False
     try:
-        with open(chats_path(), encoding="utf-8") as f:
+        if os.path.getsize(path) > MAX_CHAT_FILE_BYTES:
+            raise ValueError("файл истории превышает безопасный лимит размера")
+        with open(path, encoding="utf-8") as f:
             data = json.load(f)
-        return data if isinstance(data, list) else []
-    except Exception:
+        if not isinstance(data, list) or any(not isinstance(chat, dict) for chat in data):
+            raise ValueError("неверная структура файла истории")
+        for chat in data:
+            if not isinstance(chat.get("id"), str):
+                raise ValueError("у чата отсутствует корректный идентификатор")
+            if not isinstance(chat.get("title", "Чат"), str):
+                raise ValueError("у чата некорректное название")
+            chat.setdefault("title", "Чат")
+            messages = chat.get("messages", [])
+            if not isinstance(messages, list):
+                raise ValueError("список сообщений чата повреждён")
+            for message in messages:
+                if (not isinstance(message, dict) or message.get("role") not in ("user", "assistant")
+                        or not isinstance(message.get("content", ""), str)):
+                    raise ValueError("найдено некорректное сообщение в истории")
+                images = message.get("images", [])
+                files = message.get("files", [])
+                if (not isinstance(images, list) or any(not isinstance(image, str) for image in images)
+                        or not isinstance(files, list)
+                        or any(not isinstance(item, dict) or not isinstance(item.get("content", ""), str)
+                               for item in files)):
+                    raise ValueError("найдено некорректное вложение в истории")
+        return data
+    except FileNotFoundError:
+        return []
+    except Exception as exc:
+        # Keep the original file intact and refuse future writes rather than replacing
+        # an unreadable history with an empty list.
+        _CHAT_LOAD_FAILED = True
+        log_error("load chat history", exc)
         return []
 
 
 def save_chats(chats):
     """Persist conversations atomically and report failures instead of hiding them."""
+    if _CHAT_LOAD_FAILED:
+        log_error("save chat history", RuntimeError("история не загружена; запись заблокирована во избежание потери данных"))
+        return False
     tmp = chats_path() + ".tmp"
     try:
         os.makedirs(os.path.dirname(chats_path()), exist_ok=True)
@@ -131,6 +196,10 @@ def save_chats(chats):
             json.dump(chats, f, ensure_ascii=False, indent=2)
             f.flush()
             os.fsync(f.fileno())
+        if os.path.getsize(tmp) > MAX_CHAT_FILE_BYTES:
+            raise ValueError(
+                f"история превысит безопасный предел {MAX_CHAT_FILE_BYTES // 2**20} МБ"
+            )
         os.replace(tmp, chats_path())
         return True
     except Exception as exc:
@@ -171,6 +240,7 @@ WHISPER_DEFAULT_QUALITY = "Точнее (small, около 470 МБ)"
 GITHUB_RELEASES_API = "https://api.github.com/repos/ggml-org/whisper.cpp/releases?per_page=30"
 WHISPER_ASSET_NAMES = ("whisper-bin-x64.zip", "whisper-bin-win-cpu-x64.zip")
 WHISPER_FALLBACK_URL = "https://github.com/ggml-org/whisper.cpp/releases/download/b5454/whisper-bin-x64.zip"
+WHISPER_ENGINE_SHA256 = "6ba69e3482d7826214f90a6a9c84ca07782aec1e1d0c6a7c30c994fd5d816ccb"
 WHISPER_MODEL_URLS = [
     "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-{size}.bin",
     "https://huggingface.co/ggml-org/whisper.cpp/resolve/main/ggml-{size}.bin",
@@ -228,8 +298,12 @@ def whisper_model_ready(size):
     return os.path.exists(path) and os.path.getsize(path) > 50 * 2**20
 
 
-def download_to(url, path, progress=None):
+def download_to(url, path, progress=None, max_bytes=MAX_DOWNLOAD_BYTES, timeout=DOWNLOAD_TIMEOUT_SECONDS):
     """Скачивание с запасным вариантом через curl (как при установке Ollama)."""
+    import urllib.parse
+    parsed = urllib.parse.urlsplit(str(url))
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise RuntimeError("разрешены только HTTPS-ссылки на скачивание")
     tmp = path + ".part"
     last_t = [0.0]
     last_done = [-1]
@@ -247,26 +321,109 @@ def download_to(url, path, progress=None):
         progress(done, total)
 
     try:
-        urllib.request.urlretrieve(url, tmp, hook)
+        req = urllib.request.Request(url, headers={"User-Agent": "KernelAI"})
+        with urllib.request.urlopen(req, timeout=min(timeout, 60)) as response, open(tmp, "wb") as out:
+            if urllib.parse.urlsplit(response.geturl()).scheme != "https":
+                raise RuntimeError("переход на небезопасную HTTP-ссылку запрещён")
+            declared = response.headers.get("Content-Length")
+            if declared and int(declared) > max_bytes:
+                raise RuntimeError("загружаемый файл превышает допустимый размер")
+            received = 0
+            deadline = time.monotonic() + timeout
+            while True:
+                if time.monotonic() > deadline:
+                    raise TimeoutError("загрузка превысила допустимое время")
+                block = response.read(1024 * 1024)
+                if not block:
+                    break
+                received += len(block)
+                if received > max_bytes:
+                    raise RuntimeError("загружаемый файл превышает допустимый размер")
+                out.write(block)
+                if progress:
+                    progress(received, int(declared) if declared and declared.isdigit() else 0)
+            out.flush()
+            os.fsync(out.fileno())
     except Exception as first_error:
         curl = shutil.which("curl.exe") or shutil.which("curl")
         if not curl:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
             raise first_error
         if os.path.exists(tmp):
             os.remove(tmp)
-        r = subprocess.run([curl, "-L", "--fail", "--retry", "3", "-s", "-o", tmp, url],
-                           creationflags=NO_WINDOW, cwd=HOME)
-        if r.returncode != 0:
-            raise RuntimeError(f"не удалось скачать файл (curl, код {r.returncode})")
+        try:
+            r = subprocess.run([curl, "-L", "--proto", "=https", "--proto-redir", "=https",
+                                "--fail", "--retry", "3", "--connect-timeout", "20",
+                                "--max-time", str(timeout), "--max-filesize", str(max_bytes),
+                                "-s", "-o", tmp, url], creationflags=NO_WINDOW, cwd=HOME,
+                               timeout=timeout + 30)
+            if r.returncode != 0:
+                raise RuntimeError(f"не удалось скачать файл (curl, код {r.returncode})")
+            if os.path.getsize(tmp) > max_bytes:
+                raise RuntimeError("загружаемый файл превышает допустимый размер")
+        except Exception:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
     os.replace(tmp, path)
 
 
-def download_first(urls, path, progress=None):
+def safe_extract_zip(archive, destination, max_bytes=MAX_ARCHIVE_BYTES, max_files=2000):
+    """Validate archive paths, file types and expanded size before extracting."""
+    import stat
+    import zipfile
+    total = 0
+    with zipfile.ZipFile(archive) as z:
+        infos = z.infolist()
+        if len(infos) > max_files:
+            raise RuntimeError("в архиве слишком много файлов")
+        for info in infos:
+            name = info.filename.replace("\\", "/")
+            normalized_name = name[:-1] if name.endswith("/") else name
+            parts = normalized_name.split("/")
+            mode = info.external_attr >> 16
+            file_type = stat.S_IFMT(mode)
+            if (not normalized_name or name.startswith("/") or ":" in name
+                    or any(ord(char) < 32 for char in name)
+                    or any(part in ("", ".", "..") for part in parts)
+                    or stat.S_ISLNK(mode)
+                    or file_type not in (0, stat.S_IFREG, stat.S_IFDIR)):
+                raise RuntimeError("в архиве найден небезопасный путь или тип файла")
+            total += info.file_size
+            if total > max_bytes:
+                raise RuntimeError("распакованный архив превышает допустимый размер")
+            if info.file_size and (not info.compress_size or info.file_size > info.compress_size * 250):
+                raise RuntimeError("в архиве найден подозрительный коэффициент сжатия")
+        z.extractall(destination)
+
+
+def verify_sha256(path, expected):
+    expected = str(expected or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", expected):
+        raise RuntimeError("не задана корректная контрольная сумма SHA-256")
+    digest = __import__("hashlib").sha256()
+    with open(path, "rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    if digest.hexdigest() != expected:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        raise RuntimeError("загруженный файл повреждён или не совпала контрольная сумма SHA-256")
+
+
+def download_first(urls, path, progress=None, max_bytes=MAX_DOWNLOAD_BYTES):
     """Пробуем адреса по очереди, пока один не сработает."""
     errors = []
     for url in urls:
         try:
-            download_to(url, path, progress)
+            download_to(url, path, progress, max_bytes=max_bytes)
             return
         except Exception as e:
             errors.append(str(e))
@@ -292,14 +449,24 @@ def whisper_engine_urls():
 
 
 def install_whisper_engine(progress=None):
-    import zipfile
     zpath = os.path.join(whisper_dir(), "engine.zip")
-    download_first(whisper_engine_urls(), zpath, progress)
+    download_first([WHISPER_FALLBACK_URL], zpath, progress, max_bytes=512 * 2**20)
+    verify_sha256(zpath, WHISPER_ENGINE_SHA256)
     bin_dir = os.path.join(whisper_dir(), "bin")
-    shutil.rmtree(bin_dir, ignore_errors=True)
-    with zipfile.ZipFile(zpath) as z:
-        z.extractall(bin_dir)
-    os.remove(zpath)
+    staging = bin_dir + ".staging-" + uuid.uuid4().hex
+    os.makedirs(staging, exist_ok=True)
+    try:
+        safe_extract_zip(zpath, staging)
+        if not any(os.path.isfile(os.path.join(root, name))
+                   for root, _, files in os.walk(staging)
+                   for name in files if name in ("whisper-cli.exe", "main.exe")):
+            raise RuntimeError("в загруженном архиве нет программы распознавания")
+        shutil.rmtree(bin_dir, ignore_errors=True)
+        os.replace(staging, bin_dir)
+        os.remove(zpath)
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
     if not find_whisper_exe():
         raise RuntimeError("в загруженном архиве нет программы распознавания")
 
@@ -307,7 +474,8 @@ def install_whisper_engine(progress=None):
 def ensure_whisper_model(size, progress=None):
     if whisper_model_ready(size):
         return
-    download_first([u.format(size=size) for u in WHISPER_MODEL_URLS], whisper_model_path(size), progress)
+    download_first([u.format(size=size) for u in WHISPER_MODEL_URLS], whisper_model_path(size), progress,
+                   max_bytes=1024 * 2**20)
     if not whisper_model_ready(size):
         raise RuntimeError("файл модели распознавания скачался не полностью")
 
@@ -340,22 +508,30 @@ def vc_redist_installed_hint():
 # ---------- чтение вложений: текст, код, Word, PDF ----------
 _ATT_CACHE = {}
 MAX_ATTACH_CHARS = 200_000
+MAX_ATTACH_CACHE_ITEMS = 16
 
 
 def read_attachment_text(path):
-    """Возвращает текст файла. PDF и Word разбираются сами, остальное читается как текст."""
+    """Extract bounded text from an attachment and keep only a small bounded cache."""
     try:
         stamp = os.path.getmtime(path)
     except OSError:
         stamp = 0
     cached = _ATT_CACHE.get(path)
     if cached and cached[0] == stamp:
+        # Refresh insertion order so frequently used entries survive eviction.
+        _ATT_CACHE.pop(path, None)
+        _ATT_CACHE[path] = cached
         return cached[1]
+
     ext = os.path.splitext(path)[1].lower()
     if ext == ".docx":
         import html
         import zipfile
         with zipfile.ZipFile(path) as z:
+            info = z.getinfo("word/document.xml")
+            if info.file_size > 16 * 2**20:
+                raise RuntimeError("Документ Word слишком велик для безопасного извлечения текста.")
             xml = z.read("word/document.xml").decode("utf-8", errors="replace")
         xml = re.sub(r"</w:p>", "\n", xml)
         xml = re.sub(r"<w:tab\s*/>", "\t", xml)
@@ -367,12 +543,47 @@ def read_attachment_text(path):
         except ImportError:
             raise RuntimeError("для чтения PDF не хватает библиотеки pypdf (python -m pip install pypdf)")
         reader = PdfReader(path)
-        text = "\n\n".join((page.extract_text() or "") for page in reader.pages)
+        if len(reader.pages) > 100:
+            raise RuntimeError("В PDF слишком много страниц (максимум 100).")
+        chunks = []
+        used = 0
+        for page in reader.pages:
+            remaining = MAX_ATTACH_CHARS - used
+            fragments = []
+            page_chars = [0]
+
+            class _PageTextLimit(Exception):
+                pass
+
+            def collect(fragment, *args):
+                if not fragment:
+                    return
+                take = min(len(fragment), max(0, remaining - page_chars[0]))
+                if take:
+                    fragments.append(fragment[:take])
+                    page_chars[0] += take
+                if take < len(fragment) or page_chars[0] >= remaining:
+                    raise _PageTextLimit()
+
+            try:
+                page.extract_text(visitor_text=collect)
+            except _PageTextLimit:
+                pass
+            part = "".join(fragments)
+            if len(part) > remaining:
+                chunks.append(part[:remaining])
+                used = MAX_ATTACH_CHARS
+                break
+            chunks.append(part)
+            used += len(part)
+            if used >= MAX_ATTACH_CHARS:
+                break
+        text = "\n\n".join(chunks)
         if not text.strip():
             raise RuntimeError("в этом PDF нет текста (возможно, это скан, то есть картинки)")
     else:
         with open(path, "rb") as f:
-            raw = f.read()
+            raw = f.read(MAX_ATTACH_CHARS * 4 + 1)
         for enc in ("utf-8-sig", "cp1251"):
             try:
                 text = raw.decode(enc)
@@ -381,7 +592,12 @@ def read_attachment_text(path):
                 continue
         else:
             text = raw.decode("utf-8", errors="replace")
+
+    if len(text) > MAX_ATTACH_CHARS:
+        text = text[:MAX_ATTACH_CHARS] + "\n[... файл обрезан ...]"
     _ATT_CACHE[path] = (stamp, text)
+    while len(_ATT_CACHE) > MAX_ATTACH_CACHE_ITEMS:
+        _ATT_CACHE.pop(next(iter(_ATT_CACHE)))
     return text
 
 
@@ -522,7 +738,13 @@ def download_update(info, progress=None):
     dest = os.path.join(update_dir(), "Kernel_AI_new.exe")
     if os.path.exists(dest):
         os.remove(dest)
-    download_to(direct_url(info["url"]), dest, progress)
+    expected = (info.get("sha256") or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", expected):
+        raise RuntimeError("обновление отклонено: в манифесте нет корректной SHA-256 суммы")
+    update_url = direct_url(info["url"])
+    if not update_url.startswith("https://"):
+        raise RuntimeError("ссылка обновления должна использовать HTTPS")
+    download_to(update_url, dest, progress, max_bytes=2 * 2**30)
     if not _is_exe(dest):
         # Google мог прислать страницу с предупреждением: достаём из неё подтверждение и пробуем ещё раз
         with open(dest, "rb") as f:
@@ -538,16 +760,14 @@ def download_update(info, progress=None):
         if not _is_exe(dest):
             raise RuntimeError("вместо программы скачалась посторонняя страница. Проверьте ссылку и доступ "
                                "«Все, у кого есть ссылка».")
-    expected = (info.get("sha256") or "").strip().lower()
-    if expected:
-        import hashlib
-        digest = hashlib.sha256()
-        with open(dest, "rb") as f:
-            for block in iter(lambda: f.read(1 << 20), b""):
-                digest.update(block)
-        if digest.hexdigest() != expected:
-            os.remove(dest)
-            raise RuntimeError("файл обновления повреждён или подменён (не совпала контрольная сумма)")
+    import hashlib
+    digest = hashlib.sha256()
+    with open(dest, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            digest.update(block)
+    if digest.hexdigest() != expected:
+        os.remove(dest)
+        raise RuntimeError("файл обновления повреждён или подменён (не совпала контрольная сумма)")
     return dest
 
 
@@ -633,8 +853,10 @@ def ensure_vc_redist(progress=None, status=None):
                 pct = int(done * 100 / total)
                 say(f"Скачиваю Visual C++: {pct}% ({done / 2**20:.0f} из {total / 2**20:.0f} МБ)")
 
-        download_to(VC_REDIST_URL, path, hooked)
+        download_to(VC_REDIST_URL, path, hooked, max_bytes=100 * 2**20)
         say("Скачивание Visual C++ завершено.")
+
+    verify_windows_authenticode(path, "O=Microsoft Corporation")
 
     say("Устанавливаю Visual C++. Обычно 1–3 минуты, иногда до 5. "
         "Индикатор может не двигаться — установщик Windows работает в фоне, это нормально...")
@@ -702,9 +924,6 @@ CTX_OPTIONS = {
     "8 192": 8192,
     "16 384": 16384,
     "32 768": 32768,
-    "65 536": 65536,
-    "131 072": 131072,
-    "262 144": 262144,
 }
 CREATIVITY = {"Точнее": 0.3, "Сбалансированно": None, "Креативнее": 1.0}
 
@@ -798,6 +1017,7 @@ TTS_VOICES = {
 }
 TTS_DEFAULT_VOICE = "Денис (мужской)"
 TTS_ENGINE_URL = "https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_windows_amd64.zip"
+TTS_ENGINE_SHA256 = "f3c58906402b24f3a96d92145f58acba6d86c9b5db896d207f78dc80811efcea"
 TTS_VOICE_URL = "https://huggingface.co/rhasspy/piper-voices/resolve/main/ru/ru_RU/{v}/medium/ru_RU-{v}-medium.onnx"
 
 
@@ -836,24 +1056,61 @@ def tts_ready(voice):
 
 
 def install_tts(voice, progress_for):
-    import zipfile
     if not find_piper_exe():
         zpath = os.path.join(tts_dir(), "engine.zip")
-        download_first([TTS_ENGINE_URL], zpath, progress_for("Скачиваю движок озвучивания"))
+        download_first([TTS_ENGINE_URL], zpath, progress_for("Скачиваю движок озвучивания"),
+                       max_bytes=512 * 2**20)
+        verify_sha256(zpath, TTS_ENGINE_SHA256)
         engine = os.path.join(tts_dir(), "engine")
-        shutil.rmtree(engine, ignore_errors=True)
-        with zipfile.ZipFile(zpath) as z:
-            z.extractall(engine)
-        os.remove(zpath)
+        staging = engine + ".staging-" + uuid.uuid4().hex
+        os.makedirs(staging, exist_ok=True)
+        try:
+            safe_extract_zip(zpath, staging)
+            if not any(name.lower() == "piper.exe"
+                       for _, _, files in os.walk(staging) for name in files):
+                raise RuntimeError("в загруженном архиве нет программы озвучивания")
+            shutil.rmtree(engine, ignore_errors=True)
+            os.replace(staging, engine)
+            os.remove(zpath)
+        except Exception:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
         if not find_piper_exe():
             raise RuntimeError("в загруженном архиве нет программы озвучивания")
     os.makedirs(os.path.join(tts_dir(), "voices"), exist_ok=True)
     onnx = tts_voice_path(voice)
     url = TTS_VOICE_URL.format(v=voice)
     if not (os.path.exists(onnx) and os.path.getsize(onnx) > 10 * 2**20):
-        download_first([url], onnx, progress_for("Скачиваю голос"))
+        download_first([url], onnx, progress_for("Скачиваю голос"), max_bytes=512 * 2**20)
     if not os.path.exists(onnx + ".json"):
-        download_first([url + ".json"], onnx + ".json")
+        download_first([url + ".json"], onnx + ".json", max_bytes=10 * 2**20)
+
+
+def verify_windows_authenticode(path, expected_organization):
+    """Require a valid Windows Authenticode signature from the expected publisher."""
+    if os.name != "nt":
+        raise RuntimeError("проверка цифровой подписи установщика поддерживается только в Windows")
+    expected_pattern = re.escape(expected_organization)
+    script = ("$s=Get-AuthenticodeSignature -LiteralPath $env:KERNELAI_VERIFY_PATH; "
+              "if ($s.Status -ne 'Valid') { exit 2 }; "
+              f"if ($s.SignerCertificate.Subject -notmatch '{expected_pattern}') {{ exit 3 }}; "
+              "Write-Output $s.SignerCertificate.Subject")
+    env = os.environ.copy()
+    env["KERNELAI_VERIFY_PATH"] = os.path.abspath(path)
+    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                            capture_output=True, text=True, timeout=30, creationflags=NO_WINDOW, env=env)
+    if result.returncode != 0:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        raise RuntimeError("цифровая подпись установщика отсутствует, недействительна или принадлежит другому издателю")
+    return result.stdout.strip()
+
+
+def verify_ollama_installer(path):
+    """Require a valid Windows Authenticode signature from Ollama Inc."""
+    return verify_windows_authenticode(path, "O=Ollama Inc")
 
 
 def tts_clean_text(text):
