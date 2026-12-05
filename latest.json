@@ -1,6 +1,6 @@
 {
   "version": "2.0.12",
   "url": "https://github.com/kyrylopov/Kernels/releases/download/v2.0.12/Kernel_AI.exe",
-  "sha256": "7AED6F662E41D1DF6253D352A1ABA4E944375DC9570646CFB323EA739E35B45D",
+  "sha256": "DFF64039AD10D6DE070462F927CBA2DD27FA2E1C88F20A31DB0BF814DD61FF52",
   "notes": "Исправления: закрытие без зависания, вставка текста, прокрутка во время генерации, озвучка полного ответа, копирование, мониторинг ЦП 2 раза/сек, WebView2, Snap, меню повтора ответа"
 }
