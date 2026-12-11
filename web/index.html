@@ -5,8 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Kernel AI</title>
   <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="appearance.css">
 </head>
-<body class="booting native-frame">
+<body class="booting">
   <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
     <defs><linearGradient id="kg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#a99dff"/><stop offset="1" stop-color="#5568f2"/></linearGradient></defs>
     <symbol id="kernel-logo" viewBox="0 0 48 48">
@@ -17,17 +18,35 @@
       <circle cx="35.5" cy="24" r="6.4" fill="#fff" fill-opacity=".2"/>
       <circle cx="35.5" cy="24" r="3.1" fill="#fff"/>
     </symbol>
+<symbol id="palette" viewBox="0 0 24 24"><path d="M12 22a1 1 0 0 1 0-20 10 9 0 0 1 10 9 5 5 0 0 1-5 5h-2.25a1.75 1.75 0 0 0-1.4 2.8l.3.4a1.75 1.75 0 0 1-1.4 2.8z" xmlns="http://www.w3.org/2000/svg" /><circle cx="13.5" cy="6.5" r=".5" fill="currentColor" xmlns="http://www.w3.org/2000/svg" /><circle cx="17.5" cy="10.5" r=".5" fill="currentColor" xmlns="http://www.w3.org/2000/svg" /><circle cx="6.5" cy="12.5" r=".5" fill="currentColor" xmlns="http://www.w3.org/2000/svg" /><circle cx="8.5" cy="7.5" r=".5" fill="currentColor" xmlns="http://www.w3.org/2000/svg" /></symbol>
+<symbol id="image" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2" ry="2" xmlns="http://www.w3.org/2000/svg" /><circle cx="9" cy="9" r="2" xmlns="http://www.w3.org/2000/svg" /><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21" xmlns="http://www.w3.org/2000/svg" /></symbol>
+<symbol id="layers" viewBox="0 0 24 24"><path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z" xmlns="http://www.w3.org/2000/svg" /><path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12" xmlns="http://www.w3.org/2000/svg" /><path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17" xmlns="http://www.w3.org/2000/svg" /></symbol>
+<symbol id="panel-left" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2" xmlns="http://www.w3.org/2000/svg" /><path d="M9 3v18" xmlns="http://www.w3.org/2000/svg" /></symbol>
+<symbol id="panel-top" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2" xmlns="http://www.w3.org/2000/svg" /><path d="M3 9h18" xmlns="http://www.w3.org/2000/svg" /></symbol>
+<symbol id="messages-square" viewBox="0 0 24 24"><path d="M16 10a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 14.286V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" xmlns="http://www.w3.org/2000/svg" /><path d="M20 9a2 2 0 0 1 2 2v10.286a.71.71 0 0 1-1.212.502l-2.202-2.202A2 2 0 0 0 17.172 19H10a2 2 0 0 1-2-2v-1" xmlns="http://www.w3.org/2000/svg" /></symbol>
+<symbol id="sliders-horizontal" viewBox="0 0 24 24"><path d="M10 5H3" xmlns="http://www.w3.org/2000/svg" /><path d="M12 19H3" xmlns="http://www.w3.org/2000/svg" /><path d="M14 3v4" xmlns="http://www.w3.org/2000/svg" /><path d="M16 17v4" xmlns="http://www.w3.org/2000/svg" /><path d="M21 12h-9" xmlns="http://www.w3.org/2000/svg" /><path d="M21 19h-5" xmlns="http://www.w3.org/2000/svg" /><path d="M21 5h-7" xmlns="http://www.w3.org/2000/svg" /><path d="M8 10v4" xmlns="http://www.w3.org/2000/svg" /><path d="M8 12H3" xmlns="http://www.w3.org/2000/svg" /></symbol>
+<symbol id="panels-top-left" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2" xmlns="http://www.w3.org/2000/svg" /><path d="M3 9h18" xmlns="http://www.w3.org/2000/svg" /><path d="M9 21V9" xmlns="http://www.w3.org/2000/svg" /></symbol>
   </svg>
-  <div class="windowbar">
-    <div class="windowbar-drag pywebview-drag-region" id="windowDragRegion">
-      <svg class="windowbar-mark" aria-hidden="true"><use href="#kernel-logo"/></svg>
-      <span class="windowbar-title">Kernel AI</span>
+  <div class="startup-screen" id="startupScreen" role="status" aria-live="polite">
+    <svg class="startup-logo" aria-hidden="true"><use href="#kernel-logo"/></svg>
+    <p>Запускаем Kernel AI…</p>
+    <span class="startup-spinner" aria-hidden="true"></span>
+  </div>
+  <section class="ollama-onboarding" id="ollamaOnboarding" hidden aria-labelledby="ollamaOnboardingTitle">
+    <div class="ollama-onboarding-card">
+      <svg class="ollama-onboarding-logo" aria-hidden="true"><use href="#kernel-logo"/></svg>
+      <div class="eyebrow">KERNEL AI</div>
+      <h1 id="ollamaOnboardingTitle">Сначала загрузите Ollama</h1>
+      <p>Kernel AI загрузит автономный движок Ollama в папку данных приложения. Он нужен для запуска моделей на компьютере.</p>
+      <p class="ollama-onboarding-warning">Архив включает ускорение NVIDIA. На компьютерах с видеокартой AMD Ollama пока будет считать на процессоре.</p>
+      <button class="primary-button" id="ollamaOnboardingInstall" type="button">Загрузить Ollama</button>
+      <p class="ollama-onboarding-status" id="ollamaOnboardingStatus" role="status" aria-live="polite" hidden></p>
     </div>
-    <div class="window-controls">
-      <button class="window-control" id="windowMinimize" data-tip="Свернуть" data-tip-always data-tip-pos="bottom" aria-label="Свернуть">&#8212;</button>
-      <button class="window-control maximize-control" id="windowMaximize" data-tip="Развернуть" data-tip-always data-tip-pos="bottom" aria-label="Развернуть">&#9633;</button>
-      <button class="window-control window-close" id="windowClose" data-tip="Закрыть" data-tip-always data-tip-pos="bottom" aria-label="Закрыть">&#10005;</button>
-    </div>
+  </section>
+  <div class="ollama-download-progress" id="ollamaDownloadProgress" hidden role="status" aria-live="polite">
+    <div class="ollama-download-head"><strong id="ollamaDownloadTitle">Скачивание Ollama</strong><span id="ollamaDownloadPercent">0%</span></div>
+    <div class="ollama-download-track"><i id="ollamaDownloadFill"></i></div>
+    <div class="ollama-download-details" id="ollamaDownloadDetails">Подготовка загрузки…</div>
   </div>
   <div class="app-shell">
     <aside class="sidebar" id="sidebar">
@@ -36,26 +55,25 @@
         <div class="brand"><svg class="brand-mark" aria-hidden="true"><use href="#kernel-logo"/></svg><div class="brand-text"><b>Kernel AI</b><small>LOCAL INTELLIGENCE</small></div></div>
         <button class="sb-toggle" id="sidebarToggle" type="button" aria-label="Свернуть панель" aria-expanded="true" data-tip="Свернуть панель" data-tip-always><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/><path d="m16 15-3-3 3-3"/></svg></button>
       </div>
-      <button class="new-chat" id="newChat" type="button" aria-label="Новый чат" data-tip="Новый чат"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg><span class="label">Новый чат</span></button>
-      <button class="chats-btn" id="chatsButton" type="button" aria-label="Ваши чаты" aria-haspopup="menu" data-tip="Чаты"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></button>
+      <button class="new-chat sidebar-action" id="newChat" type="button" aria-label="Новый чат" data-tip="Новый чат"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14"/><path d="M12 5v14"/></svg><span class="label">Новый чат</span></button>
+      <button class="chats-btn sidebar-action" id="chatsButton" type="button" aria-label="Ваши чаты" aria-haspopup="menu" data-tip="Чаты"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></button>
       <div class="sidebar-chats">
-        <div class="sidebar-chats-heading"><span>ВАШИ ЧАТЫ</span><span id="sidebarChatCount">0</span></div>
+        <div class="sidebar-chats-heading"><span>ВАШИ ЧАТЫ</span></div>
         <div class="sidebar-chat-list" id="sidebarChatList"><div class="sidebar-empty">Здесь появятся ваши разговоры</div></div>
       </div>
       </div>
       <div class="sidebar-lower">
       <div class="side-section" id="monitorSection" hidden>
-        <div class="side-label">МОНИТОРИНГ</div>
         <div class="metric-card" data-tip="Загрузка процессора"><div><span>ЦП</span><b id="metricCpu">—</b></div><div class="meter"><i id="barCpu"></i></div></div>
         <div class="metric-card" data-tip="Загрузка видеокарты"><div><span>ГП</span><b id="metricGpu">—</b></div><div class="meter"><i id="barGpu"></i></div></div>
         <div class="metric-card" data-tip="Загрузка памяти"><div><span>ОЗУ</span><b id="metricRam">—</b></div><div class="meter"><i id="barRam"></i></div></div>
       </div>
       <div class="sidebar-bottom">
-        <div class="connection" data-tip=""><i id="connectionDot"></i><span id="connectionText">Подключение к Ollama…</span></div>
+        <div class="connection" id="connectionRow" data-tip=""><i id="connectionDot"></i><span id="connectionText">Подключение к Ollama…</span></div>
         <div class="profile-menu-wrap">
           <div class="profile-card"><span class="avatar">K</span><span><b>Kernel AI</b><small>Локальный помощник</small></span></div>
           <button class="menu-dots" id="navMenuToggle" data-tip="Меню" aria-label="Открыть меню разделов" aria-haspopup="true" aria-expanded="false">•••</button>
-          <div class="nav-menu" id="navMenu" hidden>
+          <div class="nav-menu" id="navMenu" popover="manual" hidden>
             <button class="nav-item active" data-view="chat"><span>◫</span> Чат</button>
             <button class="nav-item" data-view="models"><span>▦</span> Модели</button>
             <button class="nav-item" data-view="history"><span>◷</span> История</button>
@@ -69,19 +87,27 @@
 
     <main class="main">
       <header class="topbar">
-        <div class="crumb"><span id="pageTitle">Чат</span><span class="crumb-muted" id="pageSubtitle">Ваш локальный AI-помощник</span></div>
-        <div class="task-slot" id="taskSlot" role="status" aria-live="polite" hidden>
-          <div class="task-card">
-            <div class="task-head"><span class="task-title" id="taskTitle"></span><span class="task-meta" id="taskMeta"></span></div>
+        <div class="header-drag-space pywebview-drag-region" aria-hidden="true"></div>
+        <div class="crumb pywebview-drag-region" id="windowDragRegion"><span id="pageTitle">Чат</span></div>
+        <div class="task-slot" id="taskSlot" hidden>
+          <div class="task-card" role="status" aria-live="polite">
+            <div class="task-head"><span class="task-title" id="taskTitle"></span><span class="task-meta" id="taskMeta"></span><button class="task-details-toggle" id="taskDetailsToggle" type="button" aria-controls="taskDetails" aria-expanded="false" hidden></button></div>
             <div class="task-bar"><i id="taskFill"></i></div>
+            <div class="task-transfer" id="taskTransfer" hidden></div>
+            <div class="task-details" id="taskDetails"><div class="task-details-clip"><div class="task-details-body" id="taskDetailsBody"></div></div></div>
           </div>
+          <button type="button" class="task-cancel" id="taskCancel" hidden></button>
         </div>
         <div class="top-actions">
-          <div class="model-picker" id="modelPicker"><select id="modelSelect" aria-label="Выбрать модель"><option>Загрузка моделей…</option></select></div>
         </div>
+    <div class="window-controls">
+      <button class="window-control" id="windowMinimize" data-tip="Свернуть" data-tip-always data-tip-pos="bottom" aria-label="Свернуть">&#8212;</button>
+      <button class="window-control maximize-control" id="windowMaximize" data-tip="Развернуть" data-tip-always data-tip-pos="bottom" aria-label="Развернуть">&#9633;</button>
+      <button class="window-control window-close" id="windowClose" data-tip="Закрыть" data-tip-always data-tip-pos="bottom" aria-label="Закрыть">&#10005;</button>
+    </div>
       </header>
 
-      <section class="view active" id="view-chat">
+      <section class="view active is-empty" id="view-chat">
         <div class="chat-scroll" id="chatScroll">
           <div class="welcome" id="welcome">
             <div class="welcome-orb"><svg class="logo-big" aria-hidden="true"><use href="#kernel-logo"/></svg></div>
@@ -89,28 +115,29 @@
             <h1>О чём поговорим<br><em>сегодня?</em></h1>
             <p>Ваши модели. Ваши данные. Ваш компьютер.</p>
             <div class="suggestions">
-              <button type="button" data-prompt="Объясни сложную тему простыми словами"><span class="sg-ico"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5"/><path d="M9 18h6"/><path d="M10 22h4"/></svg></span><span class="sg-text"><b>Объяснить тему</b><small>Разобраться в сложном</small></span></button>
-              <button type="button" data-prompt="Помоги написать и улучшить код"><span class="sg-ico"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m16 18 6-6-6-6"/><path d="m8 6-6 6 6 6"/></svg></span><span class="sg-text"><b>Написать код</b><small>Идеи и разработка</small></span></button>
-              <button type="button" data-prompt="Сделай краткое содержание текста"><span class="sg-ico"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M17 6H3"/><path d="M21 12H3"/><path d="M15 18H3"/></svg></span><span class="sg-text"><b>Краткое содержание</b><small>Выделить главное</small></span></button>
+              <button type="button" data-prompt="Объясни сложную тему простыми словами и приведи понятный пример."><span class="sg-ico"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5"/><path d="M9 18h6"/><path d="M10 22h4"/></svg></span><span class="sg-text"><b>Объяснить тему</b><small>Простыми словами о сложном</small></span></button>
+              <button type="button" data-prompt="Помоги написать и улучшить код: предложи решение и объясни его."><span class="sg-ico"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m16 18 6-6-6-6"/><path d="m8 6-6 6 6 6"/></svg></span><span class="sg-text"><b>Написать код</b><small>Идеи, код и отладка</small></span></button>
+              <button type="button" data-prompt="Сделай краткое содержание текста и выдели главное."><span class="sg-ico"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M17 6H3"/><path d="M21 12H3"/><path d="M15 18H3"/></svg></span><span class="sg-text"><b>Краткое содержание</b><small>Главное из длинного текста</small></span></button>
             </div>
           </div>
           <div class="messages" id="messages"></div>
         </div>
         <div class="composer-area">
-          <div class="attachments" id="attachments"></div>
+          <div class="edit-mode-bar" id="editModeBar" hidden><span>Редактирование сообщения</span><button type="button" id="cancelMessageEdit">Отменить изменение</button></div>
           <div class="composer">
+            <div class="attachments" id="attachments"></div>
             <input id="fileInput" type="file" multiple hidden accept="image/*,.pdf,.docx,.txt,.py,.md,.json,.csv,.log,.html,.css,.js,.ts,.xml,.yaml,.yml,.toml,.ini,.sql,.sh,.bat">
             <button class="tool-button" id="attachButton" data-tip="Прикрепить файлы" data-tip-always data-tip-pos="top" aria-label="Прикрепить файлы" aria-haspopup="menu" aria-expanded="false"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></button>
             <textarea id="promptInput" rows="1" placeholder="Напишите сообщение…"></textarea>
             <button class="tool-button mic-button" id="micButton" data-tip="Голосовой ввод" data-tip-always data-tip-pos="top" aria-label="Голосовой ввод"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/></svg></button>
             <button class="send-button" id="sendButton" data-tip="Отправить" data-tip-always data-tip-pos="top" aria-label="Отправить"><svg class="ico ico-fill" viewBox="0 0 24 24" aria-hidden="true"><path d="M2.01 21 23 12 2.01 3 2 10l15 2-15 2z"/></svg></button>
           </div>
-          <div class="composer-meta"><span id="voiceNote">Enter — отправить · Shift + Enter — новая строка</span><span id="contextInfo">Локальная обработка</span></div>
+          <div class="composer-meta"><span id="voiceNote" role="status"></span><span id="contextInfo"></span><div class="model-picker" id="modelPicker"><button id="modelTrigger" class="model-btn composer-model-trigger" type="button" aria-expanded="false" aria-controls="chatOptions"></button></div></div>
         </div>
       </section>
 
       <section class="view" id="view-models">
-        <div class="page-content"><div class="page-heading"><div><div class="eyebrow">OLLAMA LIBRARY</div><h1>Модели</h1><p>Управляйте моделями, установленными на вашем компьютере.</p></div><div style="display:flex;gap:8px"><button class="secondary-button" id="installOllama" hidden>Установить Ollama</button><button class="secondary-button" id="refreshModels">↻ Обновить</button></div></div><div class="model-grid" id="modelGrid"></div><div class="custom-model"><div><b>Установить другую модель</b><p>Введите имя модели из библиотеки Ollama.</p></div><div class="custom-model-input"><input id="customModelName" placeholder="например, llama3.2:3b"><button class="primary-button" id="customPull">Установить</button></div></div></div>
+        <div class="page-content"><div class="page-heading"><div><div class="eyebrow">OLLAMA LIBRARY</div><h1>Модели</h1><p>Управляйте моделями, установленными на вашем компьютере.</p></div><div style="display:flex;gap:8px"><button class="secondary-button" id="installOllama" hidden>Установить Ollama</button><button class="secondary-button btn-spin" id="refreshModels" type="button"><svg class="spin-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg><span class="spin-clip"><span class="spin-label">Обновить</span></span></button></div></div><div class="model-grid" id="modelGrid"></div><div class="custom-model"><div><b>Установить другую модель</b><p>Введите имя модели из библиотеки Ollama.</p></div><div class="custom-model-input"><input id="customModelName" placeholder="например, llama3.2:3b"><button class="primary-button" id="customPull">Установить</button></div></div></div>
       </section>
 
       <section class="view" id="view-history">
@@ -123,11 +150,13 @@
           <div class="settings-layout">
             <nav class="settings-tabs" aria-label="Разделы настроек">
               <button class="settings-tab active" data-tab="general"><span>◐</span>Основные</button>
+              <button class="settings-tab" type="button" data-tab="appearance"><span>✦</span>Кастомизация</button>
               <button class="settings-tab" data-tab="model"><span>▤</span>Модель</button>
               <button class="settings-tab" data-tab="voice"><span>♩</span>Голос</button>
               <button class="settings-tab" data-tab="about"><span>↻</span>О приложении</button>
             </nav>
             <div class="settings-panels">
+              <div class="settings-panel" id="settings-appearance"></div>
 
               <div class="settings-panel active" id="settings-general">
                 <section class="set-section">
@@ -161,6 +190,23 @@
                       <div class="set-row sub"><div class="set-text"><h4>Видеокарта</h4></div><div class="set-control"><label class="switch"><input type="checkbox" data-metric="gpu_load" checked aria-label="Видеокарта"><span></span></label></div></div>
                       <div class="set-row sub"><div class="set-text"><h4>Оперативная память</h4></div><div class="set-control"><label class="switch"><input type="checkbox" data-metric="ram" checked aria-label="Оперативная память"><span></span></label></div></div>
                     </div>
+                    <div class="set-row">
+                      <div class="set-text"><h4>Статус Ollama</h4><p>Индикатор и подпись о том, запущена ли Ollama.</p></div>
+                      <div class="set-control"><label class="switch"><input type="checkbox" data-sidebar-label="connection" checked aria-label="Статус Ollama"><span></span></label></div>
+                    </div>
+                    <div class="metric-options" id="connectionOptions">
+                      <div class="set-row sub">
+                        <div class="set-text"><h4>Подпись статуса</h4><p>Текст «Ollama подключена» рядом с индикатором.</p></div>
+                        <div class="set-control"><label class="switch"><input type="checkbox" id="settingConnText" checked aria-label="Подпись статуса"><span></span></label></div>
+                      </div>
+                      <div class="set-row sub" id="connectionPosRow" hidden>
+                        <div class="set-text"><h4>Положение индикатора</h4><p>В свёрнутой панели индикатор всегда по центру.</p></div>
+                        <div class="set-control">
+                          <div class="seg" data-for="settingConnPos"><button type="button" data-value="left">Слева</button><button type="button" data-value="center">По центру</button><button type="button" data-value="right">Справа</button></div>
+                          <select id="settingConnPos" hidden><option value="left">Слева</option><option value="center">По центру</option><option value="right">Справа</option></select>
+                        </div>
+                      </div>
+                    </div>
                   </div>
                 </section>
               </div>
@@ -170,15 +216,16 @@
                   <h2>Ответы</h2>
                   <div class="set-group">
                     <div class="set-row">
-                      <div class="set-text"><h4>Стиль ответов</h4><p>Баланс точности и креативности.</p></div>
-                      <div class="set-control">
-                        <div class="seg" data-for="settingCreativity"><button type="button" data-value="Точнее">Точнее</button><button type="button" data-value="Сбалансированно">Баланс</button><button type="button" data-value="Креативнее">Креативнее</button></div>
-                        <select id="settingCreativity" hidden><option value="Точнее">Точнее</option><option value="Сбалансированно">Сбалансированно</option><option value="Креативнее">Креативнее</option></select>
-                      </div>
+                      <div class="set-text"><h4>Макс. длина ответа</h4><p>Предел токенов на один ответ модели.</p></div>
+                      <div class="set-control"><select class="set-select" id="settingNumPredict"><option value="2048">2 048</option><option value="4096">4 096 (по умолчанию)</option><option value="8192">8 192</option><option value="16384">16 384</option></select></div>
                     </div>
                     <div class="set-row">
-                      <div class="set-text"><h4>Длина контекста</h4><p>Сколько текста модель удерживает в разговоре.</p></div>
-                      <div class="set-control"><select class="set-select" id="settingContext"><option value="Авто (по умолчанию)">Авто (по умолчанию)</option><option value="8 192">8 192</option><option value="16 384">16 384</option><option value="32 768">32 768</option></select></div>
+                      <div class="set-text"><h4>Показывать размышления</h4><p>Отображать скрытый блок рассуждений (&lt;think&gt;) у думающих моделей.</p></div>
+                      <div class="set-control"><label class="switch"><input type="checkbox" id="settingShowThinking" aria-label="Показывать размышления"><span></span></label></div>
+                    </div>
+                    <div class="set-row set-row-col">
+                      <div class="set-text"><h4>Системный промпт</h4><p>Своя инструкция для модели (оставьте пустым для стандартной).</p></div>
+                      <textarea class="set-textarea" id="settingSystemPrompt" rows="3" placeholder="Например: Отвечай кратко и с примерами на Python…"></textarea>
                     </div>
                   </div>
                 </section>
@@ -219,6 +266,10 @@
                       <div class="set-text"><h4>Голос</h4><p>Piper читает ответы вслух локальным голосом.</p></div>
                       <div class="set-control"><select class="set-select" id="settingTtsVoice"></select><button class="set-button" id="testVoice">Прослушать</button></div>
                     </div>
+                    <div class="set-row">
+                      <div class="set-text"><h4><label for="settingTtsVolume">Громкость озвучивания</label></h4></div>
+                      <div class="set-control tts-volume"><input type="range" id="settingTtsVolume" min="0" max="100" value="100"><output id="ttsVolumeValue" for="settingTtsVolume">100%</output></div>
+                    </div>
                   </div>
                 </section>
               </div>
@@ -238,6 +289,16 @@
                   </div>
                   <p class="set-note" id="updateStatus"></p>
                 </section>
+                <section class="set-section" id="ollamaEngineSection" hidden>
+                  <h2>Движок Ollama</h2>
+                  <div class="set-group">
+                    <div class="set-row">
+                      <div class="set-text"><h4>Автономная версия</h4><p>Проверить и обновить движок, загруженный Kernel AI.</p></div>
+                      <div class="set-control"><button class="set-button" id="updateOllamaEngine" type="button">Проверить</button></div>
+                    </div>
+                  </div>
+                  <p class="set-note" id="ollamaEngineStatus"></p>
+                </section>
                 <section class="set-section">
                   <h2>Журнал ошибок</h2>
                   <div class="set-group">
@@ -249,6 +310,7 @@
                 </section>
               </div>
 
+
             </div>
           </div>
         </div>
@@ -256,6 +318,20 @@
       <div class="toast" id="toast"></div>
     </main>
   </div>
+
+<div class="snap-preview" aria-hidden="true"></div>
+<div class="float-menu chat-options" id="chatOptions" hidden>
+    <label for="modelSelect">Модель</label>
+    <select id="modelSelect" aria-label="Выбрать модель"><option>Загрузка моделей…</option></select>
+    <button class="float-item" id="addChatModel">＋ Добавить модель</button>
+    <div class="chat-style-label">Стиль ответов</div>
+    <div class="seg" data-for="settingCreativity"><button type="button" data-value="Точнее">Точнее</button><button type="button" data-value="Сбалансированно">Баланс</button><button type="button" data-value="Креативнее">Креативнее</button></div>
+                        <select id="settingCreativity" hidden><option value="Точнее">Точнее</option><option value="Сбалансированно">Сбалансированно</option><option value="Креативнее">Креативнее</option></select>
+    <label for="settingContext">Длина контекста</label>
+    <select class="set-select" id="settingContext"><option value="Авто (по умолчанию)">Авто (по умолчанию)</option><option value="8 192">8 192</option><option value="16 384">16 384</option><option value="32 768">32 768</option><option value="65 536">65 536</option><option value="131 072">131 072</option></select>
+    <small>Настройки ответа (применяются ко всем чатам)</small>
+  </div>
+  <script src="appearance.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

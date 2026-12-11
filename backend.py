@@ -15,6 +15,7 @@ import wave
 from pathlib import Path
 
 import core
+import appearance_store
 
 
 class KernelAPI:
@@ -44,10 +45,14 @@ class KernelAPI:
         self._maximized = False
         self._animating = False
         self._close_approved_once = False
+        self._close_requested = False
         self._close_confirmation_pending = False
         self.settings = core.load_settings()
-        self.chats = core.load_chats()
-        self.chat_load_error = core._CHAT_LOAD_FAILED
+        # Chat history can contain large base64 attachments. Read it on the first
+        # history request so constructing the window stays quick.
+        self.chats = []
+        self.chat_load_error = False
+        self._chats_loaded = False
         self.models = self._load_catalog()
         self._tasks = {}
         self._task_chats = {}
@@ -57,10 +62,48 @@ class KernelAPI:
         self._voice_installing = False
         self._tts_installing = False
         self._ollama_install_task = None
+        self._update_task = None
+        self._vc_redist_task = None
         self._cpu_primed = False
+        self._wallpaper_session = None
 
     def attach_window(self, window):
         self.window = window
+        # The appearance library starts one session per run so wallpapers that are
+        # no longer referenced by any profile can be collected safely.
+        try:
+            self._wallpaper_session = appearance_store.start_wallpaper_session()
+        except Exception as exc:
+            core.log_error("appearance wallpaper session", exc)
+            self._wallpaper_session = None
+
+    def save_appearance(self, value):
+        try:
+            return appearance_store.save(value)
+        except Exception as exc:
+            core.log_error("appearance save", exc)
+            raise
+
+    def store_wallpaper(self, uri):
+        try:
+            return appearance_store.put_image(uri)
+        except Exception as exc:
+            core.log_error("appearance wallpaper", exc)
+            raise
+
+    def load_wallpaper(self, key):
+        try:
+            return appearance_store.get_image(key)
+        except Exception as exc:
+            core.log_error("appearance wallpaper", exc)
+            raise
+
+    def export_appearance(self, value):
+        try:
+            return appearance_store.export(self.window, value)
+        except Exception as exc:
+            core.log_error("appearance export", exc)
+            raise
 
     def minimize_window(self):
         if self.window:
@@ -155,6 +198,18 @@ class KernelAPI:
         if getattr(self, "_animating", False):
             return self._maximized
         if sys.platform == "win32":
+            hwnd = self._hwnd()
+            if hwnd:
+                try:
+                    import ctypes
+                    if ctypes.windll.user32.IsZoomed(hwnd):
+                        # The window was maximized natively (Aero Snap or the system menu):
+                        # restore it through the OS instead of animating from a wrong rect.
+                        self.window.restore()
+                        self._maximized = False
+                        return False
+                except Exception as exc:
+                    core.log_error("восстановление окна", exc)
             try:
                 result = self._animate_toggle()
             except Exception as exc:
@@ -172,6 +227,88 @@ class KernelAPI:
             self._maximized = True
         return self._maximized
 
+    def is_window_maximized(self):
+        hwnd = self._hwnd()
+        if hwnd:
+            try:
+                import ctypes
+                if ctypes.windll.user32.IsZoomed(hwnd):
+                    return True
+            except Exception:
+                pass
+        return bool(getattr(self, "_maximized", False))
+
+    def start_window_drag(self):
+        """Run the native window move loop so Windows Snap works.
+
+        The frameless window is moved by the OS exactly like a normal caption:
+        dragging to the top of the screen maximizes it and the side edges tile it.
+        """
+        hwnd = self._hwnd()
+        if not hwnd:
+            return {"ok": False, "error": "Окно ещё не готово."}
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        user32.SendMessageW.restype = ctypes.c_ssize_t
+
+        def begin():
+            user32.ReleaseCapture()
+            point = wintypes.POINT()
+            user32.GetCursorPos(ctypes.byref(point))
+            lparam = (point.y << 16) | (point.x & 0xFFFF)
+            user32.SendMessageW(hwnd, 0x00A1, 0x0002, lparam)  # WM_NCLBUTTONDOWN / HTCAPTION
+
+        try:
+            try:
+                from System import Action
+                self.window.native.Invoke(Action(begin))
+            except Exception:
+                begin()
+            return {"ok": True}
+        except Exception as exc:
+            core.log_error("перемещение окна", exc)
+            return {"ok": False, "error": str(exc)}
+
+    def snap_window(self, mode):
+        """Maximize, or tile the frameless window on half of the monitor work area."""
+        hwnd = self._hwnd()
+        if not hwnd:
+            return {"ok": False, "error": "Окно ещё не готово."}
+        mode = str(mode or "")
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        if mode == "max":
+            try:
+                self.window.maximize()
+            except Exception as exc:
+                core.log_error("разворачивание окна", exc)
+                return {"ok": False, "error": str(exc)}
+            return {"ok": True}
+        if mode not in ("left", "right"):
+            return {"ok": False, "error": "Неизвестный режим."}
+
+        class MONITORINFO(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                        ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+
+        user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+        user32.MonitorFromWindow.restype = wintypes.HANDLE
+        user32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(MONITORINFO)]
+        info = MONITORINFO()
+        info.cbSize = ctypes.sizeof(MONITORINFO)
+        if not user32.GetMonitorInfoW(user32.MonitorFromWindow(hwnd, 2), ctypes.byref(info)):
+            return {"ok": False, "error": "Не удалось определить рабочую область экрана."}
+        work = info.rcWork
+        width = (work.right - work.left) // 2
+        height = work.bottom - work.top
+        x = work.left if mode == "left" else work.left + width
+        user32.SetWindowPos(hwnd, None, x, work.top, width, height, 0x0004 | 0x0010)
+        self._maximized = False
+        return {"ok": True}
+
     def _do_destroy(self):
         """Destroy the window outside the native 'closing' event stack (avoids Win32 hang)."""
         try:
@@ -186,10 +323,15 @@ class KernelAPI:
 
     def close_window(self):
         """Called from JS or internally: approve close and destroy on a short timer."""
+        if self._close_requested:
+            return {"ok": True}
+        self._close_requested = True
         self._close_approved_once = True
         self._close_confirmation_pending = False
         # Never call destroy() directly from a pywebview API/JS stack — it deadlocks on Windows.
-        threading.Timer(0.05, self._do_destroy).start()
+        timer = threading.Timer(0.05, self._do_destroy)
+        timer.daemon = True
+        timer.start()
         return {"ok": True}
 
     def on_window_closing(self):
@@ -201,13 +343,12 @@ class KernelAPI:
         """
         if self._close_approved_once:
             self._close_approved_once = False
+            self._close_requested = True
             return True
-        # Best-effort draft save; never block close on JS.
-        try:
-            self.window.evaluate_js("try{window.saveDraft&&window.saveDraft()}catch(e){}")
-        except Exception:
-            pass
+        # Do not call into WebView from its native closing callback. evaluate_js
+        # can wait on the browser UI thread, which is already processing WM_CLOSE.
         self._close_confirmation_pending = False
+        self._close_requested = True
         return True  # allow close
 
     def cancel_close_confirm(self):
@@ -265,19 +406,7 @@ class KernelAPI:
                 if not path.is_file():
                     errors.append(f"Файл не найден: {path}")
                     continue
-                with path.open("r", encoding="utf-8-sig") as stream:
-                    models = json.load(stream)
-                if not isinstance(models, list):
-                    raise ValueError("В models.json должен находиться список моделей")
-                for model in models:
-                    if not isinstance(model, dict) or not model.get("command"):
-                        raise ValueError("У каждой модели должно быть поле command")
-                    command = str(model["command"]).strip()
-                    for prefix in ("ollama run ", "ollama pull "):
-                        if command.startswith(prefix):
-                            command = command[len(prefix):]
-                            break
-                    model["id"] = command.strip()
+                models = core.load_models(path)
                 self.catalog_error = None
                 return models
             except Exception as exc:
@@ -296,16 +425,28 @@ class KernelAPI:
         except Exception:
             return []
 
+    @staticmethod
+    def _model_key(model_id):
+        """Normalize Ollama's implicit :latest tag for catalogue matching."""
+        value = str(model_id or "").strip()
+        if value.lower().endswith(":latest"):
+            value = value[:-7]
+        return value.casefold()
+
     def _all_models(self):
         installed = self._installed()
-        known = {m["id"]: m for m in self.models}
+        installed_by_key = {self._model_key(model_id): model_id for model_id in installed}
+        known = {self._model_key(m["id"]): m for m in self.models}
         result = []
         for model in self.models:
             item = dict(model)
-            item["installed"] = item["id"] in installed
+            installed_id = installed_by_key.get(self._model_key(item["id"]))
+            item["installed"] = installed_id is not None
+            if installed_id:
+                item["installed_id"] = installed_id
             result.append(item)
         for model_id in installed:
-            if model_id not in known:
+            if self._model_key(model_id) not in known:
                 result.append({
                     "id": model_id, "name": model_id, "category": "Установлена",
                     "description": "Установленная модель Ollama.",
@@ -316,12 +457,32 @@ class KernelAPI:
 
     def bootstrap(self):
         core.setup_https()
-        ollama_installed = bool(core.find_ollama())
-        if ollama_installed:
+        install_state = core.load_install_state()
+        # Prefer an ordinary Ollama install when one exists. A cached portable
+        # path must not shadow a later system-wide install.
+        ollama_executable = core.find_installed_ollama()
+        cached_executable = None
+        if install_state.get("ollama_installed") is True:
+            cached_path = install_state.get("ollama_executable")
+            try:
+                if cached_path and core._valid_ollama_executable(cached_path):
+                    cached_executable = os.path.abspath(cached_path)
+            except (OSError, TypeError):
+                pass
+        if not ollama_executable:
+            if cached_executable and not core.is_portable_ollama(cached_executable):
+                ollama_executable = cached_executable
+            else:
+                ollama_executable = core.ollama_portable_executable() or cached_executable
+        ollama_running = core.is_running()
+        ollama_installed = bool(ollama_executable or ollama_running)
+        core.set_ollama_installed(ollama_installed, ollama_executable)
+        if ollama_installed and not ollama_running:
             threading.Thread(target=core.start_ollama, daemon=True).start()
         return {
             "app": {"name": "Kernel AI", "version": core.APP_VERSION},
             "settings": self.settings,
+            "appearance": appearance_store.load(),
             # Chat history can contain many large image attachments. Load it after
             # the first frame so it cannot delay painting the main window.
             "chats": [],
@@ -334,7 +495,11 @@ class KernelAPI:
                 "count": len(self.models),
                 "error": self.catalog_error
             },
-            "ollama": {"installed": ollama_installed, "running": False},
+            "ollama": {
+                "installed": ollama_installed,
+                "running": ollama_running,
+                "portable": core.is_portable_ollama(ollama_executable),
+            },
             "voice": {
                 # Recursive engine lookup is deferred until the interface is visible.
                 "ready": False,
@@ -358,17 +523,62 @@ class KernelAPI:
         """Return a fresh Ollama status for the frontend connection indicator."""
         return {"running": bool(core.is_running())}
 
+    def _chat_summaries(self):
+        """Return chat list without heavy base64 image payloads for fast UI updates."""
+        summaries = []
+        for chat in self.chats:
+            light_msgs = []
+            for m in chat.get("messages") or []:
+                item = {"role": m.get("role", "user"), "content": m.get("content") or ""}
+                if m.get("images"):
+                    item["has_images"] = True
+                if m.get("image_names"):
+                    item["image_names"] = m["image_names"]
+                if m.get("files"):
+                    item["files"] = [{"name": f.get("name", "файл")} for f in m["files"]]
+                light_msgs.append(item)
+            summaries.append({
+                "id": chat.get("id"),
+                "title": chat.get("title", "Чат"),
+                "model": chat.get("model"),
+                "updated": chat.get("updated", 0),
+                "messages": light_msgs,
+            })
+        return summaries
+
     def get_chats(self):
-        # The in-memory list is the source of truth. Re-reading the file here could silently
-        # throw away changes (or empty the list if the file is briefly unreadable).
+        self._ensure_chats_loaded()
         with self._lock:
-            return list(self.chats)
+            return self._chat_summaries()
+
+    def get_chat(self, chat_id):
+        """Return a single full chat (including base64 image attachments) by id."""
+        self._ensure_chats_loaded()
+        with self._lock:
+            chat = next((c for c in self.chats if c.get("id") == chat_id), None)
+            if chat is None:
+                return {"ok": False, "error": "Чат не найден."}
+            return {"ok": True, "chat": chat}
+
+    def _ensure_chats_loaded(self):
+        # The in-memory list is the source of truth. Load once and never overwrite
+        # later in-memory changes with a second disk read.
+        with self._lock:
+            if not self._chats_loaded:
+                self.chats = core.load_chats()
+                self.chat_load_error = core._CHAT_LOAD_FAILED
+                self._chats_loaded = True
+
+    def get_history_status(self):
+        self._ensure_chats_loaded()
+        return {"error": bool(self.chat_load_error)}
 
     def update_setting(self, key, value):
         allowed = {
             "theme", "keep_alive", "num_ctx_label", "creativity", "tts_voice",
-            "voice_quality", "voice_lang", "check_updates", "metrics", "monitoring",
-            "sidebar_width", "sidebar_collapsed", "language", "mic_consent"
+            "voice_quality", "voice_lang", "suppress_update_prompts", "metrics", "monitoring",
+            "sidebar_width", "sidebar_collapsed", "language", "mic_consent",
+            "system_prompt", "num_predict", "show_thinking"
         }
         if key not in allowed:
             return {"ok": False, "error": "Неизвестная настройка"}
@@ -389,77 +599,97 @@ class KernelAPI:
             self.settings.get("keep_alive", "5 минут (по умолчанию)"), "5m"
         )
 
-    def _chat_body(self, model, messages, ctx_floor=0, extra=None):
-        messages = self._trim_context_history(messages)
-        # Quiet system prompt: answer in the user's language, no preamble about language choice
-        sys_msg = {
-            "role": "system",
-            "content": (
+    def _chat_body(self, model, messages, extra=None):
+        show_thinking = bool(self.settings.get("show_thinking"))
+        custom_prompt = str(self.settings.get("system_prompt") or "").strip()
+        if custom_prompt:
+            sys_content = custom_prompt
+        else:
+            sys_content = (
                 "Отвечай сразу по существу, без вступлений вроде "
                 "«Хорошо, я буду отвечать на русском». "
-                "Пиши на том же языке, на котором написан запрос пользователя. "
-                "Не раскрывай цепочку рассуждений и не используй теги <think>."
-            ),
-        }
+                "Пиши на том же языке, на котором написан запрос пользователя."
+            )
+            if not show_thinking:
+                sys_content += " Не раскрывай цепочку рассуждений и не используй теги <think>."
+        sys_msg = {"role": "system", "content": sys_content}
         if not messages or messages[0].get("role") != "system":
             messages = [sys_msg] + list(messages)
+        selected_context = self.settings.get("num_ctx_label", "Авто (по умолчанию)")
+        context_limit = core.CTX_OPTIONS.get(selected_context, 0)
+        if context_limit:
+            context_limit = min(context_limit, 131072)
+        else:
+            prompt_tokens = sum(
+                core.estimate_tokens_text(message.get("content") or "")
+                + 800 * len(message.get("images") or [])
+                for message in messages
+            )
+            required = int(prompt_tokens * 1.15) + 4096
+            context_sizes = (8192, 16384, 32768, 65536, 131072)
+            context_limit = next((size for size in context_sizes if size >= required), 131072)
+            if required > context_limit:
+                raise RuntimeError(
+                    "Сообщение слишком большое для автоматического лимита 131 072 токена. "
+                    "Разделите файл или выберите меньше текста."
+                )
+        messages = self._trim_context_history(messages, context_limit)
         body = {
             "model": model,
             "messages": messages,
             "stream": True,
-            "keep_alive": self._keep_alive_value()
+            "keep_alive": self._keep_alive_value(),
+            # Ollama's system prompt alone cannot disable reasoning on models such
+            # as Qwen3/Qwen4. When the UI hides reasoning, disable it in the API
+            # request so it cannot consume the generation budget without an answer.
+            "think": show_thinking
         }
         options = {}
-        ctx = core.CTX_OPTIONS.get(
-            self.settings.get("num_ctx_label", "Авто (по умолчанию)"), 0
-        )
-        if ctx:
-            options["num_ctx"] = min(ctx, 32768)
-        else:
-            need = sum(
-                core.estimate_tokens_text(m.get("content") or "")
-                + 800 * len(m.get("images") or [])
-                for m in messages
-            )
-            need = int(need * 1.15) + 1024
-            if need > 3500 or ctx_floor:
-                target = max(
-                    next((c for c in (8192, 16384, 32768) if c >= need), 32768),
-                    ctx_floor
-                )
-                options["num_ctx"] = target
+        options["num_ctx"] = context_limit
         temp = core.CREATIVITY.get(
             self.settings.get("creativity", "Сбалансированно")
         )
         if temp is not None:
             options["temperature"] = temp
-        options["num_predict"] = 4096
+        try:
+            num_predict = int(self.settings.get("num_predict") or 4096)
+        except (TypeError, ValueError):
+            num_predict = 4096
+        options["num_predict"] = max(256, min(32768, num_predict))
         if extra:
             options.update(extra)
         if options:
             body["options"] = options
         return body
 
-    def _trim_context_history(self, messages):
-        """Keep the most recent conversation that fits a conservative context budget."""
-        selected = self.settings.get("num_ctx_label", "Авто (по умолчанию)")
-        ctx = min(core.CTX_OPTIONS.get(selected, 0) or 32768, 32768)
-        budget = max(2048, min(ctx - 2048, 262144))
+    def _trim_context_history(self, messages, context_limit):
+        """Keep recent turns within the context limit chosen for this request."""
+        budget = max(1024, context_limit - 4096)
+        system_messages = [message for message in messages if message.get("role") == "system"]
+        conversation_messages = [message for message in messages if message.get("role") != "system"]
         result = []
-        used = 0
+        used = sum(core.estimate_tokens_text(message.get("content") or "") for message in system_messages)
         image_bytes = 0
-        for message in reversed(messages):
+        if used >= budget:
+            raise RuntimeError("Системная инструкция превышает выбранный размер контекста.")
+        for message in reversed(conversation_messages):
             cost = core.estimate_tokens_text(message.get("content") or "")
             cost += 800 * len(message.get("images") or [])
             message_image_bytes = sum(len(image) * 3 // 4 for image in (message.get("images") or []))
             if result and image_bytes + message_image_bytes > self.MAX_CONTEXT_IMAGE_BYTES:
                 break
-            if result and used + cost > budget:
+            if used + cost > budget:
+                if not result:
+                    raise RuntimeError(
+                        f"Последнее сообщение требует примерно {cost:,} токенов, "
+                        f"а выбранный лимит оставляет {budget:,} токенов для текста. "
+                        "Выберите «Авто» или увеличьте контекст в настройках."
+                    )
                 break
             result.append(message)
             used += cost
             image_bytes += message_image_bytes
-        return list(reversed(result))
+        return system_messages + list(reversed(result))
 
     def _prepare_attachments(self, attachments):
         images, image_names, files = [], [], []
@@ -643,6 +873,7 @@ class KernelAPI:
         speed = None
         reported = None
         done_received = False
+        thinking_seen = False
         try:
             if not core.is_running() and not core.start_ollama():
                 raise RuntimeError("Ollama не запущена. Установите или запустите Ollama.")
@@ -651,13 +882,13 @@ class KernelAPI:
             else:
                 self._emit("chat_stage", {"task_id": task_id, "stage": "Анализирую запрос"})
             body = self._chat_body(model, self._plain_history(history))
-            request = core.urllib.request.Request(
-                core.OLLAMA_URL + "/api/chat",
+            show_thinking = bool(self.settings.get("show_thinking"))
+            thinking_open = False
+            with core.ollama_request(
+                "/api/chat",
                 data=json.dumps(body).encode("utf-8"),
-                headers={"Content-Type": "application/json"}
-            )
-            _opener = core.urllib.request.build_opener(core.urllib.request.ProxyHandler({}))
-            with _opener.open(request, timeout=3600) as response:
+                timeout=3600,
+            ) as response:
                 with self._lock:
                     self._task_responses[task_id] = response
                 try:
@@ -675,9 +906,33 @@ class KernelAPI:
                         if data.get("error"):
                             raise RuntimeError(data["error"])
                         message = data.get("message") or {}
+                        think_chunk = message.get("thinking") or ""
+                        if think_chunk:
+                            thinking_seen = True
+                            if show_thinking:
+                                emit_text = ("<think>" if not thinking_open else "") + think_chunk
+                                thinking_open = True
+                                remaining = self.MAX_GENERATED_CHARS - len(answer)
+                                if remaining > 0:
+                                    emit_text = emit_text[:remaining]
+                                    answer += emit_text
+                                    self._emit("chat_chunk", {"task_id": task_id, "text": emit_text})
+                            else:
+                                # Throttle thinking stage events — one every ~0.8s is enough
+                                now = time.time()
+                                last = getattr(self, "_last_think_emit", 0)
+                                if now - last >= 0.8:
+                                    self._last_think_emit = now
+                                    self._emit("chat_stage", {"task_id": task_id, "stage": "Думаю"})
                         chunk = message.get("content") or ""
                         if chunk:
-                            chunk = self._strip_think_tags(chunk)
+                            if thinking_open:
+                                close_tag = "</think>\n\n"
+                                answer += close_tag
+                                self._emit("chat_chunk", {"task_id": task_id, "text": close_tag})
+                                thinking_open = False
+                            if not show_thinking:
+                                chunk = self._strip_think_tags(chunk)
                             if not chunk:
                                 continue
                             remaining = self.MAX_GENERATED_CHARS - len(answer)
@@ -692,14 +947,12 @@ class KernelAPI:
                                 break
                             answer += chunk
                             self._emit("chat_chunk", {"task_id": task_id, "text": chunk})
-                        elif message.get("thinking"):
-                            # Throttle thinking stage events — one every ~0.8s is enough
-                            now = time.time()
-                            last = getattr(self, "_last_think_emit", 0)
-                            if now - last >= 0.8:
-                                self._last_think_emit = now
-                                self._emit("chat_stage", {"task_id": task_id, "stage": "Думаю"})
                         if data.get("done"):
+                            if thinking_open:
+                                close_tag = "</think>"
+                                answer += close_tag
+                                self._emit("chat_chunk", {"task_id": task_id, "text": close_tag})
+                                thinking_open = False
                             done_received = True
                             count, duration = data.get("eval_count"), data.get("eval_duration")
                             speed = count / (duration / 1e9) if count and duration else None
@@ -714,7 +967,13 @@ class KernelAPI:
             if not done_received and not stop_event.is_set():
                 raise RuntimeError("Поток Ollama завершился до получения признака done. Ответ не сохранён как завершённый.")
 
-            answer = self._strip_think_tags(answer)
+            if not show_thinking:
+                answer = self._strip_think_tags(answer)
+            if not answer.strip() and not stop_event.is_set():
+                detail = "Модель присылала только скрытые рассуждения." if thinking_seen else "Модель не прислала текст ответа."
+                raise RuntimeError(
+                    f"Ollama завершила запрос без ответа. {detail} Повторите запрос или попробуйте прикрепить меньше файлов."
+                )
             assistant = {"role": "assistant", "content": answer}
             if history and history[-1].get("role") == "user":
                 history.append(assistant)
@@ -775,6 +1034,7 @@ class KernelAPI:
         create=False: never (re)create a chat that no longer exists - returns None instead.
         model=None:   keep the model already stored for the chat.
         """
+        self._ensure_chats_loaded()
         if not messages:
             return None
         image_bytes = sum(
@@ -823,16 +1083,18 @@ class KernelAPI:
                 chat["model"] = model
             chat["updated"] = time.time()
             self.chats.sort(key=lambda c: c.get("updated", 0), reverse=True)
-            if not core.save_chats(self.chats):
+            if not core.save_single_chat(chat):
                 self.chats = old_chats
                 if old_state is not None:
                     chat.clear()
                     chat.update(old_state)
-                raise OSError(f"Не удалось записать файл истории: {core.chats_path()}")
-        self._emit("history_changed", self.chats)
+                raise OSError(f"Не удалось записать файл истории: {core.chats_dir()}")
+            summaries = self._chat_summaries()
+        self._emit("history_changed", summaries)
         return chat_id
 
     def rename_chat(self, chat_id, title):
+        self._ensure_chats_loaded()
         title = (title or "").strip()[:80]
         if not title:
             return {"ok": False, "error": "Название не может быть пустым."}
@@ -843,17 +1105,19 @@ class KernelAPI:
             had_title = "title" in chat
             old_title = chat.get("title")
             chat["title"] = title
-            if not core.save_chats(self.chats):
+            if not core.save_single_chat(chat):
                 if had_title:
                     chat["title"] = old_title
                 else:
                     chat.pop("title", None)
                 return {"ok": False, "error": "Не удалось сохранить новое название: история не записалась на диск."}
-        self._emit("history_changed", self.chats)
+            summaries = self._chat_summaries()
+        self._emit("history_changed", summaries)
         return {"ok": True}
 
     def set_chat_model(self, chat_id, model):
         """Remember which model this particular chat uses. Rolls back if the file cannot be written."""
+        self._ensure_chats_loaded()
         model = (model or "").strip()
         if not model:
             return {"ok": False, "error": "Не выбрана модель."}
@@ -864,7 +1128,7 @@ class KernelAPI:
             had_model = "model" in chat
             old_model = chat.get("model")
             chat["model"] = model
-            if not core.save_chats(self.chats):
+            if not core.save_single_chat(chat):
                 if had_model:
                     chat["model"] = old_model
                 else:
@@ -874,6 +1138,7 @@ class KernelAPI:
 
     def replace_chat_messages(self, chat_id, messages):
         """Save the chat with some messages removed. An empty list removes the chat itself."""
+        self._ensure_chats_loaded()
         if not isinstance(messages, list):
             return {"ok": False, "error": "Некорректные данные."}
         with self._lock:
@@ -887,34 +1152,69 @@ class KernelAPI:
             deleted = not messages
             if deleted:
                 self.chats = [c for c in self.chats if c.get("id") != chat_id]
+                saved_ok = core.delete_single_chat(chat_id)
             else:
                 chat["messages"] = messages
-            if not core.save_chats(self.chats):
+                saved_ok = core.save_single_chat(chat)
+            if not saved_ok:
                 self.chats = old_chats
                 chat["messages"] = old_messages
                 return {"ok": False, "error": "Не удалось сохранить историю."}
-        self._emit("history_changed", self.chats)
+            summaries = self._chat_summaries()
+        self._emit("history_changed", summaries)
         return {"ok": True, "deleted": deleted}
 
     def delete_chat(self, chat_id):
+        self._ensure_chats_loaded()
         with self._lock:
             if not any(c.get("id") == chat_id for c in self.chats):
                 return {"ok": True}  # already gone
             old_chats = list(self.chats)
             self.chats = [c for c in old_chats if c.get("id") != chat_id]
-            if not core.save_chats(self.chats):
+            if not core.delete_single_chat(chat_id):
                 self.chats = old_chats
                 return {"ok": False, "error": "Не удалось удалить чат: история не записалась на диск."}
             # stop a running generation of this chat; the worker will not recreate the chat
             self._cancel_chat_tasks(chat_id)
-        self._emit("history_changed", self.chats)
+            summaries = self._chat_summaries()
+        self._emit("history_changed", summaries)
         return {"ok": True}
 
     def export_chat(self, chat_id):
+        self._ensure_chats_loaded()
         chat = next((c for c in self.chats if c.get("id") == chat_id), None)
         if not chat:
             return {"ok": False, "error": "Чат не найден."}
         return {"ok": True, "text": core.export_chat_text(chat), "filename": re.sub(r'[\\/:*?"<>|]+', "", chat.get("title", "chat"))[:40] or "chat"}
+
+    def save_export(self, text, filename="chat"):
+        """Show a native Save dialog and write the chat as a UTF-8 Markdown file."""
+        if self.window is None:
+            return {"ok": False, "error": "Окно приложения ещё не готово."}
+        try:
+            import webview
+            safe_name = Path(str(filename or "chat")).name
+            safe_name = re.sub(r'[\\/:*?"<>|]+', "", safe_name).strip() or "chat"
+            if not safe_name.lower().endswith(".md"):
+                safe_name += ".md"
+            documents = os.path.join(os.path.expanduser("~"), "Documents")
+            initial_dir = documents if os.path.isdir(documents) else core.HOME
+            selected = self.window.create_file_dialog(
+                webview.FileDialog.SAVE,
+                directory=initial_dir,
+                save_filename=safe_name,
+                file_types=("Markdown (*.md)",),
+            )
+            if not selected:
+                return {"ok": True, "cancelled": True}
+            destination = Path(selected[0])
+            if destination.suffix.lower() != ".md":
+                destination = destination.with_suffix(".md")
+            destination.write_text(str(text or ""), encoding="utf-8")
+            return {"ok": True, "path": str(destination)}
+        except Exception as exc:
+            core.log_error("save chat export", exc)
+            return {"ok": False, "error": str(exc)}
 
     def pull_model(self, model_id):
         model_id = str(model_id or "").strip()
@@ -937,13 +1237,12 @@ class KernelAPI:
         try:
             if not core.is_running() and not core.start_ollama():
                 raise RuntimeError("Ollama не запущена.")
-            request = core.urllib.request.Request(
-                core.OLLAMA_URL + "/api/pull",
+            layers, samples = {}, []
+            with core.ollama_request(
+                "/api/pull",
                 data=json.dumps({"model": model_id, "stream": True}).encode(),
-                headers={"Content-Type": "application/json"}
-            )
-            layers, samples, best = {}, [], 0.0
-            with core.urllib.request.urlopen(request, timeout=3600) as response:
+                timeout=3600,
+            ) as response:
                 while True:
                     line = response.readline(self.MAX_OLLAMA_LINE_BYTES + 1)
                     if not line:
@@ -956,25 +1255,40 @@ class KernelAPI:
                     if data.get("error"):
                         raise RuntimeError(data["error"])
                     status = data.get("status", "")
-                    if data.get("total") and status.startswith("pulling"):
-                        layers[status] = (data.get("completed", 0), data["total"])
+                    progress = None
+                    downloaded_bytes = total_bytes = speed_bps = eta_seconds = None
+                    reported_total = data.get("total")
+                    reported_completed = data.get("completed", 0)
+                    if (status.startswith("pulling")
+                            and isinstance(reported_total, (int, float)) and reported_total > 0):
+                        if not isinstance(reported_completed, (int, float)):
+                            reported_completed = 0
+                        layer_id = data.get("digest") or status
+                        layers[layer_id] = (reported_completed, reported_total)
                         done = sum(v[0] for v in layers.values())
                         total = sum(v[1] for v in layers.values())
-                        best = max(best, done / max(total, 1))
+                        downloaded_bytes, total_bytes = done, total
+                        # Ollama reports progress per layer. Keep each digest separate and
+                        # recompute the aggregate; a completed first layer is not a completed model.
+                        progress = min(done / max(total, 1), 0.99)
                         now = time.time()
                         samples.append((now, done))
                         samples = [s for s in samples if now - s[0] <= 6]
-                        label = f"{int(best * 100)}% · {done / 2**30:.1f} из {total / 2**30:.1f} ГБ"
+                        label = f"{int(progress * 100)}% · {done / 2**30:.1f} из {total / 2**30:.1f} ГБ"
                         if len(samples) >= 2:
                             dt = samples[-1][0] - samples[0][0]
                             if dt >= 1.5 and samples[-1][1] > samples[0][1]:
-                                speed = (samples[-1][1] - samples[0][1]) / dt
-                                label += f" · {speed * 8 / 1e6:.0f} Мбит/с"
-                                label += f" · осталось ~{core.fmt_eta((total-done)/speed)}"
+                                speed_bps = (samples[-1][1] - samples[0][1]) / dt
+                                eta_seconds = max(0, (total - done) / speed_bps)
+                                label += f" · {speed_bps * 8 / 1e6:.0f} Мбит/с"
+                                label += f" · осталось ~{core.fmt_eta(eta_seconds)}"
                     else:
                         label = core.STATUS_TEXT.get(status, status)
-                        best = None
-                    self._emit("model_progress", {"id": model_id, "progress": best, "text": label})
+                    self._emit("model_progress", {
+                        "id": model_id, "progress": progress, "text": label,
+                        "downloaded": downloaded_bytes, "total": total_bytes,
+                        "speed_bps": speed_bps, "eta_seconds": eta_seconds,
+                    })
             self._emit("model_operation_done", {"ok": True, "id": model_id, "models": self._all_models()})
         except Exception as exc:
             core.log_error("загрузка модели", exc)
@@ -985,13 +1299,12 @@ class KernelAPI:
 
     def delete_model(self, model_id):
         try:
-            request = core.urllib.request.Request(
-                core.OLLAMA_URL + "/api/delete",
+            core.ollama_request(
+                "/api/delete",
                 data=json.dumps({"model": model_id}).encode(),
-                headers={"Content-Type": "application/json"},
-                method="DELETE"
-            )
-            core.urllib.request.urlopen(request, timeout=30).close()
+                method="DELETE",
+                timeout=30,
+            ).close()
             return {"ok": True, "models": self._all_models()}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
@@ -1033,10 +1346,7 @@ class KernelAPI:
 
     def get_metrics(self):
         self._ensure_metrics_thread()
-        # never include model platform / location text
-        cache = dict(getattr(self, "_metrics_cache", {}) or {})
-        cache.pop("model", None)
-        return cache
+        return dict(getattr(self, "_metrics_cache", {}) or {})
 
     def free_memory(self):
         with self._lock:
@@ -1073,7 +1383,9 @@ class KernelAPI:
                 def callback(done, total):
                     if total:
                         self._emit("voice_install_status", {
-                            "text": f"{label}: {int(done * 100 / total)}%"
+                            "text": f"{label}: {int(done * 100 / total)}%",
+                            "downloaded": done,
+                            "total": total,
                         })
                 return callback
             if not core.vc_redist_installed_hint():
@@ -1168,7 +1480,12 @@ class KernelAPI:
             def factory(label):
                 def callback(done, total):
                     progress = (done / total) if total else None
-                    self._emit("tts_install_status", {"text": str(label), "progress": progress})
+                    self._emit("tts_install_status", {
+                        "text": str(label),
+                        "progress": progress,
+                        "downloaded": done,
+                        "total": total,
+                    })
                 return callback
 
             core.install_tts(voice, factory)
@@ -1179,6 +1496,43 @@ class KernelAPI:
         finally:
             with self._lock:
                 self._tts_installing = False
+
+    def install_vc_redist(self):
+        """Install the Microsoft Visual C++ runtime that piper.exe needs."""
+        with self._lock:
+            if self._vc_redist_task:
+                return {"ok": True, "task_id": self._vc_redist_task, "already_running": True}
+            task_id = uuid.uuid4().hex
+            self._vc_redist_task = task_id
+        try:
+            threading.Thread(target=self._vc_redist_worker, args=(task_id,), daemon=True).start()
+        except Exception:
+            with self._lock:
+                self._vc_redist_task = None
+            raise
+        return {"ok": True, "task_id": task_id}
+
+    def _vc_redist_worker(self, task_id):
+        try:
+            def progress(done, total):
+                self._emit("vc_redist_progress", {
+                    "progress": done / total if total else None,
+                    "downloaded": done,
+                    "total": total,
+                })
+            changed = core.ensure_vc_redist(
+                progress,
+                status=lambda msg: self._emit("vc_redist_status", {"text": msg}),
+            )
+            # The runtime may now be available for piper.exe as well.
+            core.ensure_piper_runtime()
+            self._emit("vc_redist_done", {"ok": True, "installed": bool(changed)})
+        except Exception as exc:
+            core.log_error("установка Visual C++", exc)
+            self._emit("vc_redist_done", {"ok": False, "error": str(exc)})
+        finally:
+            with self._lock:
+                self._vc_redist_task = None
 
     def speak(self, text):
         """Start offline TTS in a background thread so the UI never freezes."""
@@ -1194,11 +1548,13 @@ class KernelAPI:
                 return {"ok": False, "need_install": "tts", "voice": voice_label}
             # stop previous synthesis if any
             prev = getattr(self, "_tts_holder", None)
-            if prev and prev.get("p") and prev["p"].poll() is None:
-                try:
-                    prev["p"].kill()
-                except Exception:
-                    pass
+            if prev:
+                prev["stopped"] = True
+                if prev.get("p") and prev["p"].poll() is None:
+                    try:
+                        prev["p"].kill()
+                    except Exception:
+                        pass
             task_id = uuid.uuid4().hex
             threading.Thread(target=self._speak_worker, args=(task_id, clean, voice), daemon=True).start()
             return {"ok": True, "started": True, "task_id": task_id}
@@ -1207,25 +1563,45 @@ class KernelAPI:
             return {"ok": False, "error": str(exc)}
 
     def _speak_worker(self, task_id, clean, voice):
-        # Prefer chunked synthesis when the text is long
         chunks = core.split_for_tts(clean, limit=260) if hasattr(core, "split_for_tts") else [clean]
-        path = os.path.join(core.tts_dir(), f"speech_{uuid.uuid4().hex}.wav")
-        holder = {}
+        chunks = [c for c in chunks if c.strip()] or [clean]
+        holder = {"stopped": False}
         self._tts_holder = holder
+        total = len(chunks)
         try:
-            # For simplicity still synth full cleaned text (split is best-effort for future)
-            core.synth_piper(clean, voice, path, holder=holder)
-            with open(path, "rb") as file:
-                audio = base64.b64encode(file.read()).decode("ascii")
-            self._emit("tts_audio", {"task_id": task_id, "audio": audio})
+            for idx, chunk in enumerate(chunks):
+                if holder.get("stopped"):
+                    break
+                path = os.path.join(core.tts_dir(), f"speech_{uuid.uuid4().hex}.wav")
+                try:
+                    core.synth_piper(chunk, voice, path, holder=holder)
+                    if holder.get("stopped"):
+                        break
+                    with open(path, "rb") as file:
+                        audio = base64.b64encode(file.read()).decode("ascii")
+                    self._emit("tts_audio", {
+                        "task_id": task_id,
+                        "audio": audio,
+                        "chunk_index": idx,
+                        "total_chunks": total,
+                    })
+                finally:
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
         except Exception as exc:
-            core.log_error("озвучивание", exc)
-            self._emit("tts_error", {"task_id": task_id, "error": str(exc)})
+            if not holder.get("stopped"):
+                core.log_error("озвучивание", exc)
+                if str(exc) == "VC_REDIST_MISSING":
+                    self._emit("tts_error", {
+                        "task_id": task_id,
+                        "need_vc_redist": True,
+                        "error": "Для озвучивания не хватает компонентов Microsoft Visual C++.",
+                    })
+                else:
+                    self._emit("tts_error", {"task_id": task_id, "error": str(exc)})
         finally:
-            try:
-                os.remove(path)
-            except OSError:
-                pass
             if getattr(self, "_tts_holder", None) is holder:
                 self._tts_holder = None
 
@@ -1235,6 +1611,55 @@ class KernelAPI:
             return {"ok": True, "update": result}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
+
+    def install_update(self, info):
+        if not getattr(sys, "frozen", False) or sys.platform != "win32":
+            return {"ok": False, "error": "Автоматическое обновление доступно в установленной версии для Windows."}
+        if not isinstance(info, dict) or not info.get("version"):
+            return {"ok": False, "error": "В данных обновления отсутствует версия."}
+        with self._lock:
+            if self._update_task:
+                return {"ok": True, "task_id": self._update_task, "already_running": True}
+            task_id = uuid.uuid4().hex
+            self._update_task = task_id
+        try:
+            threading.Thread(target=self._install_update_worker, args=(task_id, dict(info)), daemon=True).start()
+        except Exception:
+            with self._lock:
+                self._update_task = None
+            raise
+        return {"ok": True, "task_id": task_id}
+
+    def _install_update_worker(self, task_id, info):
+        try:
+            self._emit("app_update_status", {"text": "Скачиваю обновление…", "version": info.get("version")})
+
+            def progress(downloaded, total):
+                self._emit("app_update_progress", {
+                    "downloaded": downloaded,
+                    "total": total,
+                    "progress": downloaded / total if total else None,
+                    "version": info.get("version"),
+                })
+
+            new_executable = core.download_update(info, progress)
+            old_executable = str(Path(sys.executable).resolve())
+            subprocess.Popen(
+                [new_executable, "--apply-update", old_executable, str(os.getpid())],
+                cwd=os.path.dirname(old_executable),
+                creationflags=core.DETACHED | core.NO_WINDOW,
+                close_fds=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            self._emit("app_update_ready", {"ok": True, "version": info.get("version")})
+        except Exception as exc:
+            core.log_error("download application update", exc)
+            self._emit("app_update_ready", {"ok": False, "error": str(exc)})
+        finally:
+            with self._lock:
+                self._update_task = None
 
     def get_log(self):
         path = os.path.join(core.log_dir(), "app.log")
@@ -1258,48 +1683,113 @@ class KernelAPI:
             return {"ok": False, "error": str(exc)}
 
     def install_ollama(self):
+        return self._queue_ollama_task(update=False)
+
+    def update_ollama_engine(self):
+        return self._queue_ollama_task(update=True)
+
+    def _queue_ollama_task(self, update):
         with self._lock:
             if self._ollama_install_task:
                 return {"ok": True, "task_id": self._ollama_install_task, "already_running": True}
             task_id = uuid.uuid4().hex
             self._ollama_install_task = task_id
         try:
-            threading.Thread(target=self._install_ollama_worker, args=(task_id,), daemon=True).start()
+            threading.Thread(target=self._install_ollama_worker, args=(task_id, update), daemon=True).start()
         except Exception:
             with self._lock:
                 self._ollama_install_task = None
             raise
         return {"ok": True, "task_id": task_id}
 
-    def _install_ollama_worker(self, task_id):
+    def _install_ollama_worker(self, task_id, update=False):
+        installed_exe = core.find_ollama()
         try:
-            folder = os.path.join(core.data_dir(), "downloads")
-            os.makedirs(folder, exist_ok=True)
-            path = os.path.join(folder, "OllamaSetup.exe")
-            self._emit("setup_status", {"text": "Скачиваю Ollama…"})
-            core.download_to(core.OLLAMA_INSTALLER_URL, path,
-                lambda done, total: self._emit("setup_progress", {"progress": done / total if total else 0}),
-                max_bytes=1024 * 2**20)
-            core.verify_ollama_installer(path)
-            self._emit("setup_status", {"text": "Устанавливаю Ollama…"})
-            result = subprocess.run(
-                [path, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"],
-                creationflags=core.NO_WINDOW, cwd=core.HOME, timeout=600
+            if update and not core.is_portable_ollama(installed_exe):
+                raise RuntimeError("Обновление доступно только для автономной Ollama, загруженной Kernel AI.")
+            if not update and core.is_running():
+                core.set_ollama_installed(True, installed_exe)
+                self._emit("setup_status", {
+                    "text": "Ollama уже запущена. Подключаюсь…",
+                    "installed": True,
+                })
+                self._emit("setup_done", {"ok": True, "portable": core.is_portable_ollama(installed_exe)})
+                return
+            if installed_exe and not update:
+                core.set_ollama_installed(True, installed_exe)
+                self._emit("setup_status", {
+                    "text": "Использую установленную Ollama. Запускаю…",
+                    "installed": True,
+                })
+                if not core.start_ollama():
+                    raise RuntimeError(
+                        "Ollama найдена, но не запустилась. Попробуйте запустить её ещё раз."
+                    )
+                self._emit("setup_done", {"ok": True, "portable": core.is_portable_ollama(installed_exe)})
+                return
+
+            progress_state = {"time": 0.0, "downloaded": 0, "total": 0}
+
+            def report_progress(done, total, force=False):
+                now = time.monotonic()
+                progress_state["downloaded"] = done
+                progress_state["total"] = total
+                if not force and now - progress_state["time"] < 0.25:
+                    return
+                progress_state["time"] = now
+                self._emit("setup_progress", {
+                    "progress": done / total if total else 0,
+                    "downloaded": done,
+                    "total": total,
+                })
+
+            def report_status(text):
+                self._emit("setup_status", {"text": text, "installed": bool(installed_exe) and not update})
+
+            result = core.install_portable_ollama(
+                progress=lambda done, total: report_progress(done, total),
+                status=report_status,
+                update=update,
             )
-            if result.returncode:
-                raise RuntimeError(f"Установщик завершился с кодом {result.returncode}")
-            if not core.find_ollama() or (not core.is_running() and not core.start_ollama()):
-                raise RuntimeError("Ollama установлена, но не запустилась.")
-            self._emit("setup_done", {"ok": True})
+            installed_exe = result["executable"]
+            core.set_ollama_installed(True, installed_exe)
+            if result.get("unchanged"):
+                self._emit("setup_done", {"ok": True, "portable": True, "unchanged": True,
+                                           "engine_update": update})
+                return
+            report_status("Запускаю автономную Ollama…")
+            if not core.start_ollama():
+                if result.get("backup"):
+                    core.rollback_portable_ollama_update(result)
+                raise RuntimeError("Автономная Ollama распакована, но не запустилась.")
+            core.finalize_portable_ollama_update(result)
+            if not update:
+                try:
+                    os.remove(os.path.join(core.data_dir(), "downloads", "OllamaSetup.exe"))
+                except OSError:
+                    pass
+            self._emit("setup_done", {"ok": True, "portable": True, "engine_update": update})
         except Exception as exc:
             core.log_error("установка Ollama", exc)
-            self._emit("setup_done", {"ok": False, "error": str(exc)})
+            self._emit("setup_done", {"ok": False, "error": str(exc),
+                                       "installed": bool(installed_exe), "engine_update": update})
         finally:
             with self._lock:
                 self._ollama_install_task = None
 
     def close(self):
+        """Stop active backend work after the native window has closed."""
+        session = getattr(self, "_wallpaper_session", None)
+        if session is not None:
+            try:
+                session.close()
+            except Exception as exc:
+                core.log_error("appearance wallpaper session", exc)
+            self._wallpaper_session = None
         with self._lock:
+            if getattr(self, "_closed", False):
+                return True
+            self._closed = True
             active = list(self._tasks.items())
             responses = list(self._task_responses.values())
         for _, event in active:
@@ -1309,8 +1799,11 @@ class KernelAPI:
                 response.close()
             except Exception:
                 pass
-        if self.settings.get("keep_alive") == "Пока открыта программа":
-            threading.Thread(target=core.unload_all, daemon=True).start()
+        def stop_owned_server():
+            if self.settings.get("keep_alive") == "Пока открыта программа":
+                core.unload_all()
+            core.stop_ollama(shutdown=True)
+        threading.Thread(target=stop_owned_server, daemon=True).start()
         return True
 
 
@@ -1374,16 +1867,38 @@ class KernelAPI:
                 CF_UNICODETEXT = 13
                 user32 = ctypes.windll.user32
                 kernel32 = ctypes.windll.kernel32
-                user32.OpenClipboard(None)
-                user32.EmptyClipboard()
-                size = (len(text) + 1) * 2
-                h = kernel32.GlobalAlloc(0x0002, size)  # GMEM_MOVEABLE
-                p = kernel32.GlobalLock(h)
-                ctypes.memmove(p, text.encode("utf-16-le") + b"\x00\x00", size)
-                kernel32.GlobalUnlock(h)
-                user32.SetClipboardData(CF_UNICODETEXT, h)
-                user32.CloseClipboard()
-                return {"ok": True}
+                user32.OpenClipboard.argtypes = [wintypes.HWND]
+                user32.OpenClipboard.restype = wintypes.BOOL
+                user32.CloseClipboard.argtypes = []
+                user32.EmptyClipboard.argtypes = []
+                user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+                user32.SetClipboardData.restype = wintypes.HANDLE
+                kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+                kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+                kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+                kernel32.GlobalLock.restype = ctypes.c_void_p
+                kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+                kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+                if not user32.OpenClipboard(None):
+                    return {"ok": False, "error": "clipboard busy"}
+                try:
+                    user32.EmptyClipboard()
+                    raw = text.encode("utf-16-le") + b"\x00\x00"
+                    h = kernel32.GlobalAlloc(0x0002, len(raw))  # GMEM_MOVEABLE
+                    if not h:
+                        return {"ok": False, "error": "clipboard allocation failed"}
+                    p = kernel32.GlobalLock(h)
+                    if not p:
+                        kernel32.GlobalFree(h)
+                        return {"ok": False, "error": "clipboard lock failed"}
+                    ctypes.memmove(p, raw, len(raw))
+                    kernel32.GlobalUnlock(h)
+                    if not user32.SetClipboardData(CF_UNICODETEXT, h):
+                        kernel32.GlobalFree(h)
+                        return {"ok": False, "error": "clipboard set failed"}
+                    return {"ok": True}
+                finally:
+                    user32.CloseClipboard()
             # fallback via tkinter only if available
             try:
                 import tkinter as tk
@@ -1397,11 +1912,13 @@ class KernelAPI:
 
     def stop_speak(self):
         holder = getattr(self, "_tts_holder", None)
-        if holder and holder.get("p") and holder["p"].poll() is None:
-            try:
-                holder["p"].kill()
-            except Exception:
-                pass
+        if holder:
+            holder["stopped"] = True
+            if holder.get("p") and holder["p"].poll() is None:
+                try:
+                    holder["p"].kill()
+                except Exception:
+                    pass
         self._tts_holder = None
         self._emit("tts_stopped", {})
         return {"ok": True}

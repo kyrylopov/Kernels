@@ -54,17 +54,22 @@ def ollama_request(path, data=None, method=None, timeout=10, headers=None):
 
 OLLAMA_INSTALLER_URL = "https://ollama.com/download/OllamaSetup.exe"
 OLLAMA_SITE = "https://ollama.com/download"
+OLLAMA_RELEASE_API = "https://api.github.com/repos/ollama/ollama/releases/latest"
+OLLAMA_PORTABLE_ASSET = "ollama-windows-amd64.zip"
+OLLAMA_PORTABLE_MAX_DOWNLOAD = 6 * 2**30
+OLLAMA_PORTABLE_MAX_UNPACKED = 12 * 2**30
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 DETACHED = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 _OLLAMA_START_LOCK = threading.RLock()
 _OLLAMA_PROCESS = None
+_OLLAMA_SHUTDOWN_REQUESTED = False
 _CHAT_LOAD_FAILED = False
 DOWNLOAD_TIMEOUT_SECONDS = 3600
 MAX_DOWNLOAD_BYTES = 5 * 2**30
 MAX_ARCHIVE_BYTES = 512 * 2**20
 MAX_CHAT_FILE_BYTES = 768 * 2**20
 HOME = os.path.expanduser("~")   # рабочая папка для внешних программ (не временная папка .exe)
-APP_VERSION = "2.0.12"
+APP_VERSION = "2.0.15"
 # Адрес latest.json на GitHub (raw). Программа сверяет version с APP_VERSION.
 UPDATE_MANIFEST_URL = "https://raw.githubusercontent.com/kyrylopov/Kernels/main/latest.json"
 
@@ -112,6 +117,164 @@ def chats_path():
     return os.path.join(data_dir(), "chats.json")
 
 
+def chats_dir():
+    folder = os.path.join(data_dir(), "chats")
+    os.makedirs(folder, exist_ok=True)
+    return folder
+
+
+def chat_assets_dir():
+    folder = os.path.join(data_dir(), "chat_assets")
+    os.makedirs(folder, exist_ok=True)
+    return folder
+
+
+def _safe_chat_filename(chat_id):
+    cleaned = re.sub(r"[^A-Za-z0-9_-]", "", str(chat_id or ""))
+    if not cleaned:
+        raise ValueError("некорректный идентификатор чата")
+    return os.path.join(chats_dir(), f"{cleaned}.json")
+
+
+def _atomic_write_json(path, data):
+    tmp = path + ".tmp"
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def _save_image_asset(b64_data):
+    """Store a base64 image as a binary asset file keyed by SHA-256 and return its token."""
+    if not isinstance(b64_data, str) or b64_data.startswith("asset:"):
+        return b64_data
+    import hashlib
+    raw = base64.b64decode(b64_data, validate=True)
+    digest = hashlib.sha256(raw).hexdigest()
+    asset_path = os.path.join(chat_assets_dir(), f"{digest}.bin")
+    if not os.path.exists(asset_path):
+        tmp = asset_path + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(raw)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, asset_path)
+    return f"asset:{digest}"
+
+
+def _load_image_asset(token):
+    """Resolve an 'asset:<sha256>' token back into a base64 string."""
+    if not isinstance(token, str) or not token.startswith("asset:"):
+        return token
+    digest = token[6:]
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        return ""
+    asset_path = os.path.join(chat_assets_dir(), f"{digest}.bin")
+    try:
+        with open(asset_path, "rb") as f:
+            return base64.b64encode(f.read()).decode("ascii")
+    except OSError:
+        return ""
+
+
+def _dehydrate_chat(chat):
+    """Return a copy of chat with base64 images externalized to chat_assets/."""
+    out = dict(chat)
+    msgs = []
+    for m in chat.get("messages") or []:
+        msg = dict(m)
+        if msg.get("images"):
+            msg["images"] = [_save_image_asset(img) for img in msg["images"]]
+        msgs.append(msg)
+    out["messages"] = msgs
+    return out
+
+
+def _hydrate_chat(chat):
+    """Return a copy of chat with asset tokens resolved back to base64 images."""
+    out = dict(chat)
+    msgs = []
+    for m in chat.get("messages") or []:
+        msg = dict(m)
+        if msg.get("images"):
+            resolved = [_load_image_asset(img) for img in msg["images"]]
+            msg["images"] = [img for img in resolved if img]
+        msgs.append(msg)
+    out["messages"] = msgs
+    return out
+
+
+def _validate_chat_list(data):
+    if not isinstance(data, list) or any(not isinstance(chat, dict) for chat in data):
+        raise ValueError("неверная структура файла истории")
+    for chat in data:
+        _validate_chat_dict(chat)
+
+
+def _validate_chat_dict(chat):
+    if not isinstance(chat, dict) or not isinstance(chat.get("id"), str):
+        raise ValueError("у чата отсутствует корректный идентификатор")
+    if not isinstance(chat.get("title", "Чат"), str):
+        raise ValueError("у чата некорректное название")
+    chat.setdefault("title", "Чат")
+    messages = chat.get("messages", [])
+    if not isinstance(messages, list):
+        raise ValueError("список сообщений чата повреждён")
+    for message in messages:
+        if (not isinstance(message, dict) or message.get("role") not in ("user", "assistant")
+                or not isinstance(message.get("content", ""), str)):
+            raise ValueError("найдено некорректное сообщение в истории")
+        images = message.get("images", [])
+        files = message.get("files", [])
+        if (not isinstance(images, list) or any(not isinstance(image, str) for image in images)
+                or not isinstance(files, list)
+                or any(not isinstance(item, dict) or not isinstance(item.get("content", ""), str)
+                       for item in files)):
+            raise ValueError("найдено некорректное вложение в истории")
+
+
+def install_state_path():
+    return os.path.join(data_dir(), "install_state.json")
+
+
+def load_install_state():
+    try:
+        with open(install_state_path(), encoding="utf-8") as file:
+            state = json.load(file)
+        return state if isinstance(state, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_install_state(state):
+    path = install_state_path()
+    temp = path + ".tmp"
+    try:
+        with open(temp, "w", encoding="utf-8") as file:
+            json.dump(state, file, ensure_ascii=False, indent=2)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temp, path)
+        return True
+    except OSError as exc:
+        log_error("save install state", exc)
+        try:
+            os.remove(temp)
+        except OSError:
+            pass
+        return False
+
+
+def set_ollama_installed(installed, executable=None):
+    state = load_install_state()
+    state["ollama_installed"] = bool(installed)
+    state["ollama_executable"] = executable if installed else None
+    state["ollama_checked_at"] = int(time.time())
+    return save_install_state(state)
+
+
 def load_settings():
     try:
         with open(settings_path(), encoding="utf-8") as f:
@@ -144,84 +307,122 @@ def save_settings(data):
 
 def load_chats():
     global _CHAT_LOAD_FAILED
-    path = chats_path()
     _CHAT_LOAD_FAILED = False
+    cdir = chats_dir()
+    legacy_path = chats_path()
     try:
-        if os.path.getsize(path) > MAX_CHAT_FILE_BYTES:
+        # Per-chat files in chats/ are the primary storage.
+        chat_files = [
+            os.path.join(cdir, name)
+            for name in os.listdir(cdir)
+            if name.endswith(".json") and name != "index.json"
+        ]
+        if chat_files:
+            loaded = []
+            for path in chat_files:
+                with open(path, encoding="utf-8") as f:
+                    chat = json.load(f)
+                _validate_chat_dict(chat)
+                loaded.append(_hydrate_chat(chat))
+            loaded.sort(key=lambda c: c.get("updated", 0), reverse=True)
+            return loaded
+
+        # Migrate legacy monolithic chats.json if present.
+        if not os.path.exists(legacy_path):
+            return []
+        if os.path.getsize(legacy_path) > MAX_CHAT_FILE_BYTES:
             raise ValueError("файл истории превышает безопасный лимит размера")
-        with open(path, encoding="utf-8") as f:
+        with open(legacy_path, encoding="utf-8") as f:
             data = json.load(f)
-        if not isinstance(data, list) or any(not isinstance(chat, dict) for chat in data):
-            raise ValueError("неверная структура файла истории")
+        _validate_chat_list(data)
         for chat in data:
-            if not isinstance(chat.get("id"), str):
-                raise ValueError("у чата отсутствует корректный идентификатор")
-            if not isinstance(chat.get("title", "Чат"), str):
-                raise ValueError("у чата некорректное название")
-            chat.setdefault("title", "Чат")
-            messages = chat.get("messages", [])
-            if not isinstance(messages, list):
-                raise ValueError("список сообщений чата повреждён")
-            for message in messages:
-                if (not isinstance(message, dict) or message.get("role") not in ("user", "assistant")
-                        or not isinstance(message.get("content", ""), str)):
-                    raise ValueError("найдено некорректное сообщение в истории")
-                images = message.get("images", [])
-                files = message.get("files", [])
-                if (not isinstance(images, list) or any(not isinstance(image, str) for image in images)
-                        or not isinstance(files, list)
-                        or any(not isinstance(item, dict) or not isinstance(item.get("content", ""), str)
-                               for item in files)):
-                    raise ValueError("найдено некорректное вложение в истории")
+            save_single_chat(chat)
+        try:
+            os.replace(legacy_path, legacy_path + ".migrated")
+        except OSError:
+            pass
         return data
     except FileNotFoundError:
         return []
     except Exception as exc:
-        # Keep the original file intact and refuse future writes rather than replacing
+        # Keep the original files intact and refuse future writes rather than replacing
         # an unreadable history with an empty list.
         _CHAT_LOAD_FAILED = True
         log_error("load chat history", exc)
         return []
 
 
-def save_chats(chats):
-    """Persist conversations atomically and report failures instead of hiding them."""
+def save_single_chat(chat):
+    """Persist a single chat atomically to chats/<id>.json with externalized images."""
     if _CHAT_LOAD_FAILED:
         log_error("save chat history", RuntimeError("история не загружена; запись заблокирована во избежание потери данных"))
         return False
-    tmp = chats_path() + ".tmp"
     try:
-        os.makedirs(os.path.dirname(chats_path()), exist_ok=True)
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(chats, f, ensure_ascii=False, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        if os.path.getsize(tmp) > MAX_CHAT_FILE_BYTES:
-            raise ValueError(
-                f"история превысит безопасный предел {MAX_CHAT_FILE_BYTES // 2**20} МБ"
-            )
-        os.replace(tmp, chats_path())
+        _validate_chat_dict(chat)
+        path = _safe_chat_filename(chat["id"])
+        dehydrated = _dehydrate_chat(chat)
+        _atomic_write_json(path, dehydrated)
         return True
     except Exception as exc:
-        log_error("save chat history", exc)
-        try:
-            if os.path.exists(tmp):
-                os.remove(tmp)
-        except OSError:
-            pass
+        log_error("save single chat", exc)
         return False
 
 
-def load_models():
-    with open(models_file(), encoding="utf-8") as f:
+def delete_single_chat(chat_id):
+    """Remove a single chat file from chats/."""
+    if _CHAT_LOAD_FAILED:
+        return False
+    try:
+        path = _safe_chat_filename(chat_id)
+        if os.path.exists(path):
+            os.remove(path)
+        return True
+    except Exception as exc:
+        log_error("delete single chat", exc)
+        return False
+
+
+def save_chats(chats):
+    """Persist conversations atomically per-chat and report failures instead of hiding them."""
+    if _CHAT_LOAD_FAILED:
+        log_error("save chat history", RuntimeError("история не загружена; запись заблокирована во избежание потери данных"))
+        return False
+    try:
+        _validate_chat_list(chats)
+        keep_files = set()
+        for chat in chats:
+            path = _safe_chat_filename(chat["id"])
+            keep_files.add(os.path.basename(path))
+            _atomic_write_json(path, _dehydrate_chat(chat))
+        cdir = chats_dir()
+        for name in os.listdir(cdir):
+            if name.endswith(".json") and name != "index.json" and name not in keep_files:
+                try:
+                    os.remove(os.path.join(cdir, name))
+                except OSError:
+                    pass
+        return True
+    except Exception as exc:
+        log_error("save chat history", exc)
+        return False
+
+
+def load_models(path=None):
+    target = str(path) if path else models_file()
+    with open(target, encoding="utf-8-sig") as f:
         models = json.load(f)
+    if not isinstance(models, list):
+        raise ValueError("В models.json должен находиться список моделей")
     # В JSON лежит та же команда, что вы вводили в терминале.
     # Из неё берём название модели: всё, что идёт после "ollama run".
     for m in models:
-        cmd = m["command"].strip()
+        if not isinstance(m, dict) or not m.get("command"):
+            raise ValueError("У каждой модели должно быть поле command")
+        cmd = str(m["command"]).strip()
         for prefix in ("ollama run ", "ollama pull "):
             if cmd.startswith(prefix):
                 cmd = cmd[len(prefix):]
+                break
         m["id"] = cmd.strip()
     return models
 
@@ -300,6 +501,7 @@ def whisper_model_ready(size):
 
 def download_to(url, path, progress=None, max_bytes=MAX_DOWNLOAD_BYTES, timeout=DOWNLOAD_TIMEOUT_SECONDS):
     """Скачивание с запасным вариантом через curl (как при установке Ollama)."""
+    import urllib.error
     import urllib.parse
     parsed = urllib.parse.urlsplit(str(url))
     if parsed.scheme != "https" or not parsed.hostname:
@@ -344,6 +546,15 @@ def download_to(url, path, progress=None, max_bytes=MAX_DOWNLOAD_BYTES, timeout=
                     progress(received, int(declared) if declared and declared.isdigit() else 0)
             out.flush()
             os.fsync(out.fileno())
+    except urllib.error.HTTPError as first_error:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise RuntimeError(
+            f"сервер вернул HTTP {first_error.code} при скачивании. "
+            "Проверьте, что файл опубликован и его имя совпадает со ссылкой в latest.json."
+        ) from first_error
     except Exception as first_error:
         curl = shutil.which("curl.exe") or shutil.which("curl")
         if not curl:
@@ -361,6 +572,11 @@ def download_to(url, path, progress=None, max_bytes=MAX_DOWNLOAD_BYTES, timeout=
                                 "-s", "-o", tmp, url], creationflags=NO_WINDOW, cwd=HOME,
                                timeout=timeout + 30)
             if r.returncode != 0:
+                if r.returncode == 22:
+                    raise RuntimeError(
+                        "сервер отклонил ссылку (HTTP 4xx/5xx). "
+                        "Проверьте, что релиз опубликован и имя EXE совпадает со ссылкой в latest.json."
+                    )
                 raise RuntimeError(f"не удалось скачать файл (curl, код {r.returncode})")
             if os.path.getsize(tmp) > max_bytes:
                 raise RuntimeError("загружаемый файл превышает допустимый размер")
@@ -430,24 +646,6 @@ def download_first(urls, path, progress=None, max_bytes=MAX_DOWNLOAD_BYTES):
     raise RuntimeError("; ".join(errors[-2:]) or "не удалось скачать файл")
 
 
-def whisper_engine_urls():
-    urls = []
-    try:
-        req = urllib.request.Request(GITHUB_RELEASES_API, headers={"User-Agent": "KernelAI"})
-        with urllib.request.urlopen(req, timeout=15) as r:
-            releases = json.load(r)
-        for rel in releases:                     # от новых к старым, включая предварительные
-            for asset in rel.get("assets", []):
-                if asset.get("name", "").lower() in WHISPER_ASSET_NAMES:
-                    urls.append(asset["browser_download_url"])
-            if urls:
-                break
-    except Exception:
-        pass
-    urls.append(WHISPER_FALLBACK_URL)
-    return urls
-
-
 def install_whisper_engine(progress=None):
     zpath = os.path.join(whisper_dir(), "engine.zip")
     download_first([WHISPER_FALLBACK_URL], zpath, progress, max_bytes=512 * 2**20)
@@ -502,7 +700,9 @@ def vc_redist_installed_hint():
         os.path.join(sys_root, "System32", "MSVCP140.dll"),
         os.path.join(sys_root, "System32", "VCRUNTIME140_1.dll"),
     ]
-    return all(os.path.exists(p) for p in candidates[:2])
+    # piper.exe needs VCRUNTIME140_1.dll as well: without it the system hint must
+    # not claim that the runtime is complete.
+    return all(os.path.exists(p) for p in candidates)
 
 
 # ---------- чтение вложений: текст, код, Word, PDF ----------
@@ -613,7 +813,7 @@ def estimate_tokens_text(text):
 def read_context_length(model):
     """Реальный размер контекста загруженной модели (Ollama отдаёт его в /api/ps), если доступен."""
     try:
-        with urllib.request.urlopen(OLLAMA_URL + "/api/ps", timeout=2) as r:
+        with ollama_request("/api/ps", timeout=2) as r:
             for m in json.load(r).get("models") or []:
                 if model in (m.get("name"), m.get("model")):
                     value = m.get("context_length")
@@ -924,6 +1124,8 @@ CTX_OPTIONS = {
     "8 192": 8192,
     "16 384": 16384,
     "32 768": 32768,
+    "65 536": 65536,
+    "131 072": 131072,
 }
 CREATIVITY = {"Точнее": 0.3, "Сбалансированно": None, "Креативнее": 1.0}
 
@@ -932,15 +1134,15 @@ def unload_all():
     """Выгружаем из памяти все загруженные модели. Возвращает, сколько выгрузили."""
     count = 0
     try:
-        with urllib.request.urlopen(OLLAMA_URL + "/api/ps", timeout=2) as r:
+        with ollama_request("/api/ps", timeout=2) as r:
             models = json.load(r).get("models") or []
         for m in models:
             name = m.get("name") or m.get("model")
-            req = urllib.request.Request(
-                OLLAMA_URL + "/api/generate",
+            ollama_request(
+                "/api/generate",
                 data=json.dumps({"model": name, "keep_alive": 0}).encode("utf-8"),
-                headers={"Content-Type": "application/json"})
-            urllib.request.urlopen(req, timeout=10).close()
+                timeout=10,
+            ).close()
             count += 1
     except Exception:
         pass
@@ -1045,6 +1247,45 @@ def find_piper_exe():
     return None
 
 
+def ensure_piper_runtime():
+    """Copy the Visual C++ runtime next to piper.exe.
+
+    piper.exe is a separate native program, so it cannot use the DLLs bundled
+    for the Python process unless they sit in its own folder (or in System32).
+    Keeping them app-local makes TTS work even when the system runtime is
+    incomplete and avoids an administrator prompt.
+    """
+    exe = find_piper_exe()
+    if not exe:
+        return False
+    folder = os.path.dirname(exe)
+    needed = ("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")
+    if all(os.path.exists(os.path.join(folder, name)) for name in needed):
+        return True
+    sources = []
+    for base in (
+        getattr(sys, "_MEIPASS", None),
+        os.path.dirname(os.path.abspath(sys.executable)),
+        getattr(sys, "base_prefix", None),
+        os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32"),
+    ):
+        if base and base not in sources:
+            sources.append(base)
+    for name in needed:
+        destination = os.path.join(folder, name)
+        if os.path.exists(destination):
+            continue
+        for base in sources:
+            candidate = os.path.join(base, name)
+            if os.path.isfile(candidate):
+                try:
+                    shutil.copy2(candidate, destination)
+                    break
+                except OSError:
+                    continue
+    return all(os.path.exists(os.path.join(folder, name)) for name in needed)
+
+
 def tts_voice_path(voice):
     return os.path.join(tts_dir(), "voices", f"ru_RU-{voice}-medium.onnx")
 
@@ -1086,19 +1327,29 @@ def install_tts(voice, progress_for):
         download_first([url + ".json"], onnx + ".json", max_bytes=10 * 2**20)
 
 
-def verify_windows_authenticode(path, expected_organization):
+def verify_windows_authenticode(path, expected_organization, allow_unsigned=False):
     """Require a valid Windows Authenticode signature from the expected publisher."""
     if os.name != "nt":
         raise RuntimeError("проверка цифровой подписи установщика поддерживается только в Windows")
     expected_pattern = re.escape(expected_organization)
     script = ("$s=Get-AuthenticodeSignature -LiteralPath $env:KERNELAI_VERIFY_PATH; "
+              "if ($s.Status -eq 'NotSigned') { exit 4 }; "
               "if ($s.Status -ne 'Valid') { exit 2 }; "
               f"if ($s.SignerCertificate.Subject -notmatch '{expected_pattern}') {{ exit 3 }}; "
               "Write-Output $s.SignerCertificate.Subject")
     env = os.environ.copy()
     env["KERNELAI_VERIFY_PATH"] = os.path.abspath(path)
-    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
-                            capture_output=True, text=True, timeout=30, creationflags=NO_WINDOW, env=env)
+    try:
+        result = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, text=True, timeout=120, creationflags=NO_WINDOW, env=env,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            "Windows не успел проверить цифровую подпись за 120 секунд. Проверьте подключение и повторите попытку."
+        ) from exc
+    if allow_unsigned and result.returncode == 4:
+        return False
     if result.returncode != 0:
         try:
             os.remove(path)
@@ -1171,6 +1422,10 @@ def synth_piper(text, voice, out_wav, _retry=True, holder=None):
     exe = find_piper_exe()
     if not exe:
         raise RuntimeError("не установлен движок озвучивания")
+    try:
+        ensure_piper_runtime()
+    except Exception:
+        pass
     p = subprocess.Popen([exe, "--model", tts_voice_path(voice), "--output_file", out_wav],
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                          creationflags=NO_WINDOW, cwd=os.path.dirname(exe))
@@ -1183,6 +1438,8 @@ def synth_piper(text, voice, out_wav, _retry=True, holder=None):
         raise RuntimeError("озвучивание заняло слишком много времени")
     if not (os.path.exists(out_wav) and os.path.getsize(out_wav) > 44):
         err = (err_bytes or b"").decode("utf-8", errors="replace")
+        if is_vc_missing_error(p.returncode) or "VCRUNTIME" in err.upper() or "MSVCP140" in err.upper():
+            raise RuntimeError("VC_REDIST_MISSING")
         if "single codepoint" in err and _retry:
             if fix_voice_config(voice):
                 return synth_piper(text, voice, out_wav, _retry=False, holder=holder)
@@ -1272,7 +1529,7 @@ def inline_segments(text):
 def model_loaded(model):
     """True, если модель уже в памяти Ollama; False, если ещё нет; None, если не удалось узнать."""
     try:
-        with urllib.request.urlopen(OLLAMA_URL + "/api/ps", timeout=1.5) as r:
+        with ollama_request("/api/ps", timeout=1.5) as r:
             data = json.load(r)
         for m in data.get("models") or []:
             if model in (m.get("name"), m.get("model")):
@@ -1314,64 +1571,215 @@ STATUS_TEXT = {
 }
 
 
-def read_model_place():
-    """Где лежит вес модели: GPU / CPU / оба (по size_vram из Ollama)."""
+def _valid_ollama_executable(path):
     try:
-        with urllib.request.urlopen(OLLAMA_URL + "/api/ps", timeout=1.5) as r:
-            data = json.load(r)
-        models = data.get("models") or []
-        if not models:
-            return {"model": "Модель: не загружена"}
-        size = models[0].get("size") or 0
-        vram = models[0].get("size_vram") or 0
-        if size <= 0:
-            return {}
-        ratio = vram / size
-        if ratio >= 0.75:
-            text = "Модель работает на видеокарте"
-        elif ratio >= 0.08:
-            text = "Модель работает на видеокарте и процессоре"
-        else:
-            text = "Модель работает на процессоре и ОЗУ"
-        return {"model": text}
-    except Exception:
-        return {}
+        with open(path, "rb") as f:
+            return f.read(2) == b"MZ" and os.path.getsize(path) >= 1_000_000
+    except OSError:
+        return False
 
 
-def read_model_status(generating=False):
-    """В покое — где лежит модель. Во время ответа — куда сейчас идёт нагрузка (ГПУ %)."""
-    base = read_model_place()
-    if not generating:
-        return base
-    if not base:
-        return {}
-    pct = 0
+def ollama_portable_dir():
+    return os.path.join(data_dir(), "ollama")
+
+
+def ollama_portable_executable():
+    path = os.path.join(ollama_portable_dir(), "ollama.exe")
+    return path if _valid_ollama_executable(path) else None
+
+
+def is_portable_ollama(path):
     try:
-        info = read_gpu()
-        raw = str(info.get("gpu_load") or "0").replace("%", "").strip()
-        pct = int(float(raw))
-    except Exception:
-        pct = 0
-    if pct >= 35:
-        return {"model": "Сейчас считает на видеокарте"}
-    if pct <= 12:
-        return {"model": "Сейчас считает на процессоре"}
-    return {"model": "Сейчас считает на видеокарте и процессоре"}
+        return os.path.normcase(os.path.abspath(path or "")) == os.path.normcase(
+            os.path.abspath(os.path.join(ollama_portable_dir(), "ollama.exe")))
+    except (OSError, TypeError):
+        return False
+
+
+def find_installed_ollama():
+    candidates = [shutil.which("ollama")]
+    local = os.environ.get("LOCALAPPDATA", "")
+    if local:
+        candidates.append(os.path.join(local, "Programs", "Ollama", "ollama.exe"))
+    for variable in ("ProgramW6432", "ProgramFiles"):
+        base = os.environ.get(variable, "")
+        if base:
+            candidates.append(os.path.join(base, "Ollama", "ollama.exe"))
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            path = os.path.abspath(candidate)
+            # Ignore stale PATH entries and empty Windows app execution aliases.
+            if _valid_ollama_executable(path):
+                return path
+        except OSError:
+            continue
+    return None
 
 
 def find_ollama():
-    path = shutil.which("ollama")
-    if path:
-        return path
-    local = os.environ.get("LOCALAPPDATA", "")
-    candidate = os.path.join(local, "Programs", "Ollama", "ollama.exe")
-    return candidate if os.path.exists(candidate) else None
+    """Prefer a normal installation, then the private standalone copy."""
+    return find_installed_ollama() or ollama_portable_executable()
+
+
+def latest_ollama_portable_asset():
+    request = urllib.request.Request(
+        OLLAMA_RELEASE_API,
+        headers={"User-Agent": "KernelAI", "Accept": "application/vnd.github+json"},
+    )
+    with urllib.request.urlopen(request, timeout=20) as response:
+        release = json.loads(response.read(2 * 1024 * 1024).decode("utf-8"))
+    if not isinstance(release, dict) or release.get("draft") or release.get("prerelease"):
+        raise RuntimeError("GitHub не вернул последний стабильный выпуск Ollama.")
+    tag = str(release.get("tag_name") or "")
+    if not re.fullmatch(r"v?\d+(?:\.\d+){1,3}", tag):
+        raise RuntimeError("GitHub вернул выпуск Ollama без корректного номера версии.")
+    asset = next((item for item in release.get("assets", [])
+                  if item.get("name") == OLLAMA_PORTABLE_ASSET), None)
+    if not asset:
+        raise RuntimeError("В последнем выпуске Ollama не найден официальный Windows ZIP.")
+    url = asset.get("browser_download_url", "")
+    if not url.startswith("https://github.com/ollama/ollama/releases/download/"):
+        raise RuntimeError("GitHub вернул неожиданную ссылку на архив Ollama.")
+    size = int(asset.get("size") or 0)
+    if size <= 0 or size > OLLAMA_PORTABLE_MAX_DOWNLOAD:
+        raise RuntimeError("Размер архива Ollama отсутствует или превышает допустимый предел.")
+    digest = str(asset.get("digest") or "")
+    if digest and not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", digest):
+        raise RuntimeError("GitHub вернул некорректную SHA-256 сумму архива Ollama.")
+    return {
+        "version": tag,
+        "url": url,
+        "size": size,
+        "sha256": digest.partition(":")[2].lower() if digest else None,
+    }
+
+
+def _verify_ollama_binary_signature(path):
+    """Return False for unsigned files; reject invalid signatures and other publishers."""
+    return bool(verify_windows_authenticode(path, "O=Ollama Inc", allow_unsigned=True))
+
+
+def install_portable_ollama(progress=None, status=None, update=False):
+    """Download and atomically replace Ollama's standalone Windows runtime."""
+    current = ollama_portable_executable()
+    if update and not current:
+        raise RuntimeError("Портативная Ollama не установлена.")
+    release = latest_ollama_portable_asset()
+    current_version_text = get_ollama_version(current) if current else ""
+    current_version_match = re.search(r"\d+(?:\.\d+)+", current_version_text)
+    release_version = version_tuple(release["version"])
+    current_version = version_tuple(current_version_match.group(0)) if current_version_match else ()
+    if current and current_version and release_version == current_version:
+        return {"executable": current, "version": release["version"], "unchanged": True}
+
+    downloads = os.path.join(data_dir(), "downloads")
+    os.makedirs(downloads, exist_ok=True)
+    archive = os.path.join(downloads, "ollama-windows-amd64.zip")
+    stage = ollama_portable_dir() + ".staging-" + uuid.uuid4().hex
+    backup = ollama_portable_dir() + ".backup-" + uuid.uuid4().hex
+    if status:
+        status("Скачиваю автономный движок Ollama…")
+    try:
+        download_to(release["url"], archive, progress,
+                    max_bytes=OLLAMA_PORTABLE_MAX_DOWNLOAD, timeout=3600)
+        if os.path.getsize(archive) != release["size"]:
+            raise RuntimeError("Размер загруженного архива Ollama не совпал с данными GitHub.")
+        if release["sha256"]:
+            verify_sha256(archive, release["sha256"])
+        if os.path.getsize(archive) < 1_000_000:
+            raise RuntimeError("Архив Ollama слишком маленький и не похож на полный выпуск.")
+        if status:
+            status("Проверяю архив Ollama…")
+        os.makedirs(stage, exist_ok=False)
+        safe_extract_zip(archive, stage, max_bytes=OLLAMA_PORTABLE_MAX_UNPACKED, max_files=20_000)
+        candidates = []
+        for root, _, files in os.walk(stage):
+            if "ollama.exe" in {name.lower() for name in files}:
+                candidate = os.path.join(root, next(name for name in files if name.lower() == "ollama.exe"))
+                libs = os.path.join(root, "lib", "ollama")
+                if _valid_ollama_executable(candidate) and os.path.isdir(libs) and os.listdir(libs):
+                    candidates.append(candidate)
+        if len(candidates) != 1:
+            raise RuntimeError("В архиве не найдена однозначная пара ollama.exe и lib\\ollama.")
+        executable = candidates[0]
+        # If signed, require Ollama Inc.; an unsigned binary is accepted only
+        # after the archive digest (when available) and ZIP structure checks above.
+        _verify_ollama_binary_signature(executable)
+        source_dir = os.path.dirname(executable)
+        if status:
+            status("Подготавливаю автономную Ollama…")
+        destination = ollama_portable_dir()
+        os.makedirs(os.path.dirname(destination), exist_ok=True)
+        if os.path.exists(destination):
+            if not os.path.isdir(destination):
+                raise RuntimeError("Папка автономной Ollama занята файлом; её нельзя безопасно обновить.")
+            if current and _OLLAMA_PROCESS is not None and _OLLAMA_PROCESS.poll() is None:
+                stop_ollama()
+            elif update and is_running():
+                raise RuntimeError("Перед обновлением автономной Ollama закройте её внешний процесс и повторите попытку.")
+            os.replace(destination, backup)
+        try:
+            os.replace(source_dir, destination)
+        except Exception:
+            if os.path.isdir(backup) and not os.path.exists(destination):
+                os.replace(backup, destination)
+            raise
+        installed = os.path.join(destination, "ollama.exe")
+        if not _valid_ollama_executable(installed):
+            if os.path.isdir(backup):
+                shutil.rmtree(destination, ignore_errors=True)
+                os.replace(backup, destination)
+            raise RuntimeError("После распаковки автономный файл Ollama не прошёл проверку.")
+        if not get_ollama_version(installed):
+            if os.path.isdir(backup):
+                shutil.rmtree(destination, ignore_errors=True)
+                os.replace(backup, destination)
+            else:
+                shutil.rmtree(destination, ignore_errors=True)
+            raise RuntimeError("Автономный файл Ollama распакован, но не запускается.")
+        return {"executable": installed, "version": release["version"],
+                "unchanged": False, "backup": backup if os.path.isdir(backup) else None}
+    finally:
+        try:
+            os.remove(archive)
+        except OSError:
+            pass
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+def finalize_portable_ollama_update(result):
+    backup = (result or {}).get("backup")
+    if backup:
+        shutil.rmtree(backup, ignore_errors=True)
+
+
+def rollback_portable_ollama_update(result):
+    backup = (result or {}).get("backup")
+    if not backup or not os.path.isdir(backup):
+        return False
+    stop_ollama()
+    destination = ollama_portable_dir()
+    shutil.rmtree(destination, ignore_errors=True)
+    os.replace(backup, destination)
+    set_ollama_installed(True, os.path.join(destination, "ollama.exe"))
+    return True
+
+
+def get_ollama_version(executable):
+    try:
+        result = subprocess.run([executable, "--version"], capture_output=True, text=True,
+                                timeout=10, creationflags=NO_WINDOW, cwd=HOME)
+        return (result.stdout or result.stderr).strip() if result.returncode == 0 else ""
+    except Exception:
+        return ""
 
 
 def is_running():
     try:
-        urllib.request.urlopen(OLLAMA_URL + "/api/tags", timeout=2)
-        return True
+        with ollama_request("/api/tags", timeout=2):
+            return True
     except Exception:
         return False
 
@@ -1379,13 +1787,14 @@ def is_running():
 def start_ollama():
     """Start the Ollama server silently and at most once; never open a console window."""
     global _OLLAMA_PROCESS
-    exe = find_ollama()
-    if not exe:
-        return False
-
     with _OLLAMA_START_LOCK:
+        if _OLLAMA_SHUTDOWN_REQUESTED:
+            return False
         if is_running():
             return True
+        exe = find_ollama()
+        if not exe:
+            return False
 
         # Reuse an already-started child while it is still initializing.
         if _OLLAMA_PROCESS is not None and _OLLAMA_PROCESS.poll() is None:
@@ -1419,8 +1828,35 @@ def start_ollama():
         return is_running()
 
 
+def stop_ollama(shutdown=False):
+    """Stop only the Ollama process tree that this app started itself."""
+    global _OLLAMA_PROCESS, _OLLAMA_SHUTDOWN_REQUESTED
+    with _OLLAMA_START_LOCK:
+        if shutdown:
+            _OLLAMA_SHUTDOWN_REQUESTED = True
+        process = _OLLAMA_PROCESS
+        _OLLAMA_PROCESS = None
+    if process is None or process.poll() is not None:
+        return False
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill.exe", "/PID", str(process.pid), "/T", "/F"],
+                           capture_output=True, timeout=10, creationflags=NO_WINDOW)
+        else:
+            process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=3)
+        return True
+    except Exception as exc:
+        log_error("остановка запущенной приложением Ollama", exc)
+        return False
+
+
 def installed_models():
-    with urllib.request.urlopen(OLLAMA_URL + "/api/tags", timeout=5) as r:
+    with ollama_request("/api/tags", timeout=5) as r:
         data = json.load(r)
     return {m["name"] for m in data.get("models", [])}
 
@@ -1432,9 +1868,8 @@ METRICS = [
     ("cpu_load", "Нагрузка процессора", "ЦП"),
     ("gpu_load", "Нагрузка видеокарты", "ГПУ"),
     ("ram", "Загруженность оперативной памяти", "ОЗУ"),
-    ("model", "Где работает модель", "Модель"),
 ]
-DEFAULT_METRICS = ["cpu_load", "gpu_load", "ram", "model"]
+DEFAULT_METRICS = ["cpu_load", "gpu_load", "ram"]
 
 
 def read_gpu():
