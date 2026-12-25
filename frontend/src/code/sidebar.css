@@ -1,0 +1,66 @@
+/* Keep Code's primary action in the same flex layout as the chat action. */
+#codeSidebarSlot:not([hidden]) {
+  display: contents;
+}
+/* Size the Russian label for the *expanded* sidebar, even while sliding.
+   The shared button takes 28px padding/borders, an 18px icon and a 9px gap.
+   Segoe UI Semibold and the Arial fallback both fit in 12em. */
+#codeOpenProject .label {
+  font-size: min(1em, calc((var(--sb-content-width) - 55px) / 12));
+}
+#codeSidebarSlot .sidebar-chats {
+  min-height: 0;
+  overflow-y: auto;
+}
+:is(#codeSidebarSlot, .kc-popup) .sidebar-chats-heading {
+  text-transform: uppercase;
+}
+:is(#codeSidebarSlot, .kc-popup) .sidebar-chat-list {
+  min-height: 48px;
+}
+#codeProjectList {
+  flex: 0 1 auto;
+  max-height: 40%;
+}
+#codeNewTask {
+  width: 26px;
+  height: 24px;
+}
+#codeSidebarSlot .sidebar-empty {
+  white-space: normal;
+  flex: none;
+}
+:is(#codeSidebarSlot, .kc-popup) button:disabled {
+  cursor: default;
+  opacity: 0.48;
+}
+
+/* The monitor and connection row can leave less room than two list headers
+   and two full rows. Let one scroll area handle both lists in that case. */
+body.code-active .sidebar-upper {
+  container: code-sidebar / size;
+}
+@container code-sidebar (height < 292px) {
+  #codeSidebarSlot .sidebar-chats {
+    margin-top: 4px;
+    overscroll-behavior: contain;
+  }
+  #codeSidebarSlot .sidebar-chats-heading {
+    padding-bottom: 2px;
+  }
+  #codeSidebarSlot .sidebar-chat-list {
+    flex: none;
+    min-height: 0;
+    max-height: none;
+    padding-bottom: 0;
+    overflow: visible;
+  }
+  #codeSidebarSlot .sidebar-chat {
+    min-height: 30px;
+    padding-block: 4px;
+  }
+  #codeSidebarSlot .sidebar-empty {
+    padding-block: 3px;
+    line-height: 1.35;
+  }
+}

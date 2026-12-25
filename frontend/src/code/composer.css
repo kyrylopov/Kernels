@@ -1,0 +1,141 @@
+/* Use the chat welcome and composer styles. The extra project controls can
+   outgrow the space above the input, so let the timeline scroll in that case. */
+.kc-main {
+  container: code-main / size;
+}
+.kc-timeline:has(> .kc-welcome) {
+  display: flex;
+  flex-direction: column;
+  padding-block: 0;
+}
+.kc-timeline:has(> .kc-welcome):not(:has(~ .kc-terminal)) {
+  flex: 0 1 auto;
+}
+.welcome.kc-welcome {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  margin: auto auto 0;
+  padding-block: 8px clamp(16px, 50cqh - 310px, 52px);
+}
+.kc-timeline:not(:has(~ .kc-terminal)) > .kc-welcome {
+  min-height: calc(50cqh + 4px);
+}
+.kc-timeline:has(~ .kc-terminal) > .kc-welcome {
+  margin: auto;
+  padding-block: 8px 14px;
+}
+.welcome-logo.kc-hero {
+  display: grid;
+  place-items: center;
+  border-radius: 30%;
+  color: var(--accent2);
+  background: color-mix(in srgb, var(--accent) 15%, transparent);
+}
+.kc-hero svg {
+  width: 56%;
+  height: 56%;
+}
+.kc-welcome p {
+  max-width: 470px;
+  margin: 8px auto 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.45;
+}
+.kc-suggestions {
+  width: min(100%, 640px);
+}
+.kc-suggestions button {
+  flex: 0 1 calc((100% - 16px) / 3);
+  min-width: min(152px, 100%);
+}
+.kc-suggestions b {
+  color: var(--text);
+  font-weight: 600;
+}
+.kc-suggestions small {
+  display: block;
+}
+#codeEmptyOpen {
+  margin-top: 12px;
+}
+.kc-composer-area {
+  flex: none;
+}
+.kc-composer.kc-drag {
+  border-color: var(--accent);
+}
+.kc-composer .attachments {
+  max-height: clamp(72px, 50cqh - 190px, 200px);
+  overflow-y: auto;
+}
+/* The terminal can occupy 46% of the task. Keep room for the conversation
+   even when the prompt grows, with scrolling inside the prompt first. */
+.kc-composer-area:has(~ .kc-terminal) textarea {
+  max-height: clamp(62px, 50cqh - 168px, 160px);
+}
+.kc-composer-area:has(~ .kc-terminal) .attachments {
+  max-height: clamp(54px, 30cqh - 100px, 160px);
+}
+.kc-composer-area:has(~ .kc-terminal) .attachments:not(:empty) ~ textarea {
+  max-height: clamp(40px, 24cqh - 80px, 160px);
+}
+@container code-main (height < 680px) {
+  .kc-composer-area:has(~ .kc-terminal) {
+    margin-bottom: 8px;
+    max-height: calc(54cqh - 72px);
+    overflow-y: auto;
+  }
+  .kc-composer-area:has(~ .kc-terminal) .composer-meta {
+    padding-block: 4px;
+  }
+}
+#codeModelHint {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+#codeModelHint.kc-neg {
+  color: var(--danger);
+}
+@container code-main (width < 490px) {
+  .composer-area.kc-composer-area {
+    width: calc(100% - 20px);
+  }
+  .kc-timeline:has(> .kc-welcome) {
+    padding-inline: 12px;
+  }
+  .kc-suggestions button {
+    flex-basis: calc((100% - 8px) / 2);
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .kc-composer-area .composer-meta {
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .kc-composer-area .model-picker {
+    max-width: 100%;
+  }
+}
+@container code-main (width < 280px) {
+  .composer.kc-composer textarea {
+    flex: 1 0 100%;
+    order: 1;
+  }
+  .kc-composer .attachments {
+    order: 0;
+  }
+  .kc-composer button.tool-button,
+  .kc-composer .send-button {
+    order: 2;
+  }
+  .kc-composer .mic-button {
+    margin-left: auto;
+  }
+  .kc-suggestions button {
+    flex-basis: 100%;
+  }
+}

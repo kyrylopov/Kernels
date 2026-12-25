@@ -1,0 +1,422 @@
+/* The sidebar, title, settings and window controls belong to both workspaces. */
+body.code-active #newChat,
+body.code-active #chatsButton,
+body.code-active .sidebar-upper > .sidebar-chats {
+  display: none !important;
+}
+#codeRoot[hidden] {
+  display: none;
+}
+#codeRoot:not([hidden]),
+.kc-app,
+.kc-body,
+.kc-main {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
+body.code-active #pageTitle {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#modeSwitchLabel {
+  min-width: 5.9em;
+}
+.topbar .mode-switch {
+  position: relative;
+  z-index: 2;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: 38px;
+  padding: 0 11px 0 8px;
+  border: 1px solid var(--st-line);
+  border-radius: 11px;
+  background: var(--st-card);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 650;
+  white-space: nowrap;
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+.topbar .mode-switch:is(:hover, [aria-expanded="true"]) {
+  background: var(--st-hover);
+  border-color: var(--appearance-line, #6a62a8);
+}
+.mode-switch:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.mode-switch .mode-switch-icon {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+}
+.mode-switch .mode-chevron {
+  width: 14px;
+  height: 14px;
+  color: var(--st-sub);
+}
+body:not(.code-foreground) .mode-switch:is(.is-running, .needs-attention)::after {
+  content: "";
+  position: absolute;
+  right: 6px;
+  top: 6px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--green);
+}
+body:not(.code-foreground) .mode-switch.needs-attention::after {
+  background: var(--danger);
+}
+.float-menu:has(.mode-switch-item) {
+  min-width: 280px;
+  max-width: 340px;
+  padding: 8px;
+}
+.mode-switch-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  width: 100%;
+  padding: 11px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+}
+.mode-switch-item:hover {
+  background: var(--menu-hover);
+}
+.mode-switch-item.selected {
+  border-color: var(--appearance-line, #5b5492);
+  background: var(--st-hover);
+}
+.mode-switch-icon {
+  width: 32px;
+  height: 32px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--accent) 15%, var(--panel));
+  color: var(--accent2);
+}
+.mode-switch-icon svg {
+  width: 18px;
+  height: 18px;
+}
+.mode-switch-item b {
+  display: block;
+  font-size: 13px;
+}
+.mode-switch-item small {
+  display: block;
+  margin-top: 3px;
+  color: var(--st-sub);
+  font-size: 11px;
+  line-height: 1.4;
+}
+.kc-body,
+.kc-main {
+  flex-direction: column;
+}
+/* The Code context ring lives in the top bar (Kernel AI chat has its own
+   meter there); display:contents keeps the empty slot out of the flex gap. */
+#codeContextSlot {
+  display: contents;
+}
+.kc-tools {
+  display: flex;
+  align-self: flex-end;
+  gap: 4px;
+  margin: 6px 16px 0;
+}
+.kc-tools .sb-toggle[aria-pressed="true"],
+#codeSummary[aria-expanded="true"] {
+  background: var(--st-hover);
+  color: var(--accent2);
+}
+.kc-timeline {
+  overscroll-behavior: contain;
+}
+/* The dock reveals a full-width panel. Its moving edge also lays out the
+   tools, messages and terminal. Manual resizing must not be animated. */
+@property --kc-reveal {
+  syntax: "<number>";
+  inherits: false;
+  initial-value: 0;
+}
+.kc-dock {
+  --kc-reveal: 0;
+  flex: none;
+  display: flex;
+  width: calc(var(--kc-reveal) * var(--kc-panel-width));
+  overflow: clip;
+}
+.kc-dock[data-open="true"] {
+  --kc-reveal: 1;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .kc-dock {
+    transition: --kc-reveal var(--sb-dur) var(--sb-ease);
+  }
+  #codeContextRing {
+    transition: stroke-dashoffset 0.28s var(--ease-out, ease), stroke 0.2s ease;
+  }
+}
+.kc-icon {
+  flex: none;
+}
+.kc-line,
+.kc-warning,
+.kc-running {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 6px;
+}
+.kc-line {
+  justify-content: space-between;
+}
+.kc-line > small,
+.kc-tree-row span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.kc-list,
+.kc-file,
+.kc-diff,
+.kc-log,
+.kc-request {
+  overflow: auto;
+  min-height: 0;
+}
+.kc-app
+  :is(
+    .kc-file,
+    .kc-log,
+    .kc-log code,
+    .kc-terminal input,
+    .kc-diff pre,
+    .kc-action pre,
+    .kc-request pre
+  ) {
+  font:
+    13px/1.55 "Cascadia Code",
+    Consolas,
+    monospace;
+}
+.kc-file,
+.kc-log,
+.kc-diff pre,
+.kc-action pre,
+.kc-request pre {
+  margin: 0;
+  white-space: pre-wrap;
+  user-select: text;
+  overflow-wrap: anywhere;
+}
+.kc-warning,
+.kc-banner {
+  padding: 9px 14px;
+  background: color-mix(in srgb, var(--danger) 7%, var(--panel));
+  color: var(--danger);
+  max-height: 120px;
+  overflow: auto;
+}
+.kc-warning span {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+.kc-running {
+  padding: 10px 0;
+  color: var(--muted);
+}
+.kc-dot {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  background: var(--green);
+  border-radius: 50%;
+}
+.kc-action pre {
+  padding: 12px;
+  background: var(--bg);
+  border-radius: 8px;
+  overflow: auto;
+  max-height: 48vh;
+}
+.kc-action {
+  border: 1px solid var(--st-line);
+  border-radius: 10px;
+  margin: 7px 0;
+  background: var(--st-card);
+}
+.kc-action[open] {
+  padding-bottom: 8px;
+}
+.kc-app summary {
+  cursor: pointer;
+  padding: 10px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.kc-action-title {
+  font-weight: 600;
+}
+.kc-action summary small {
+  margin-left: 12px;
+}
+.kc-action[data-status="ok"] summary small,
+.kc-app .kc-pos {
+  color: var(--green);
+}
+.kc-action[data-status="error"] summary small,
+.kc-app .kc-neg {
+  color: var(--danger);
+}
+.kc-panel,
+.kc-terminal {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  min-width: 0;
+  min-height: 0;
+  font-size: 13px;
+  --sidebar-surface: var(--tone-14161c, #14161c);
+  background: var(--sidebar-surface);
+  padding: 10px 12px;
+  gap: 7px;
+}
+.light :is(.kc-panel, .kc-terminal) {
+  --sidebar-surface: var(--tone-eceef3, #eceef3);
+}
+.kc-panel {
+  width: var(--kc-panel-width);
+  border-left: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.kc-panel > .kc-line,
+.kc-terminal > .kc-line {
+  flex: none;
+}
+.kc-panel .kc-tree-row {
+  width: 100%;
+}
+.kc-panel .kc-tree-row small {
+  max-width: 30%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#codeRevert {
+  height: auto;
+  min-height: 36px;
+  white-space: normal;
+  padding-block: 6px;
+}
+.kc-panel .kc-list {
+  flex: 1;
+}
+.kc-panel > .kc-neg {
+  max-height: 30%;
+  overflow: auto;
+  user-select: text;
+}
+.kc-split {
+  position: absolute;
+  z-index: 1;
+  touch-action: none;
+}
+.kc-split:hover,
+.kc-split:focus-visible {
+  background: var(--accent);
+}
+.kc-x {
+  left: 0;
+  width: 6px;
+  top: 0;
+  bottom: 0;
+  cursor: ew-resize;
+}
+.kc-y {
+  top: -3px;
+  height: 6px;
+  left: 0;
+  right: 0;
+  cursor: ns-resize;
+}
+.kc-file,
+.kc-diff {
+  flex: 1;
+}
+.kc-diff pre > span {
+  display: block;
+}
+.kc-hunk {
+  color: var(--accent2);
+}
+.kc-add {
+  background: color-mix(in srgb, var(--green) 15%, transparent);
+}
+.kc-del {
+  background: color-mix(in srgb, var(--danger) 15%, transparent);
+}
+.kc-terminal {
+  border-top: 1px solid var(--line);
+}
+.kc-terminal input,
+.kc-log code {
+  flex: 1;
+  min-width: 0;
+}
+.kc-log {
+  flex: 1;
+  padding: 8px;
+  background: color-mix(in srgb, var(--bg) 35%, transparent);
+  border-radius: 9px;
+}
+.kc-log .kc-line {
+  justify-content: flex-start;
+  color: var(--accent2);
+}
+.kc-terminal .modal-input {
+  margin-top: 0;
+}
+.modal.kc-dialog {
+  width: min(650px, 90vw);
+  max-height: 85vh;
+  color: var(--text);
+  user-select: text;
+  overflow-wrap: anywhere;
+}
+.kc-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.kc-dialog::backdrop {
+  background: rgb(0 0 0 / 0.57);
+  backdrop-filter: blur(4px);
+}
+.kc-request {
+  padding: 14px;
+  border-radius: 10px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+}
+.kc-request pre {
+  unicode-bidi: plaintext;
+  direction: ltr;
+}

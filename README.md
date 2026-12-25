@@ -1,30 +1,30 @@
-# Kernel AI
+# Kernel AI Developer
 
-Kernel AI is a Windows desktop client for local language models managed by Ollama. The interface is built with HTML, CSS, and JavaScript and runs in `pywebview`; Python handles Ollama, local files, voice features, settings, and updates.
+## Запуск
 
-## Run from source
+Откройте каталог developer_version в VS Code и запустите Kernel AI (Developer) или используйте run.bat. Для работы нужны Python 3.11+ и WebView2. Готовый интерфейс находится в frontend/dist. При запуске main.py проверяет содержимое исходников, конфигурации, списка зависимостей и файлов dist по SHA-256. При изменениях сначала выполняются строгая проверка TypeScript и сборка Vite. При ошибке запуск останавливается. Удалять dist вручную не нужно.
 
-1. Install 64-bit Python 3.10 or newer.
-2. Run `run.bat`. It installs the packages from `requirements.txt` when needed and starts `main.py`.
-3. Install or start Ollama, then choose a model in the app.
+На этом компьютере в frontend/.tools установлены переносимые Node.js 24.24.0 и npm 10.9.2. Скрипт сборки сам находит их без изменения системного PATH. Для новой копии проекта установите Node.js 22.12+ с npm. Каталог .tools не входит в исходники. При первой сборке и изменениях package-lock.json или package.json запускается npm ci. Для запуска уже проверенной сборки Node.js не нужен.
 
-## Build the standalone EXE
+По умолчанию тестовый чат отвечает без Ollama. В настройках разработчика доступны шаблоны, задержки, ошибки и имитация загрузки. Чтобы использовать локальную модель, отключите тестовые ответы и выберите установленную модель. Данные этой версии находятся в %APPDATA%/AIModelStore-Developer.
 
-Run `build_exe.bat`. It uses Python 3.11, 3.12, or 3.13 (64-bit), creates a fresh `.buildenv`, installs the build dependencies, and writes the completed executable to `dist\KernelAI.exe`.
+## Изменение кода
 
-Python virtual environments cannot be moved between folders or Windows user profiles. The project can be moved, but `.buildenv` must be recreated; the build script does this automatically once it finds a working Python interpreter. It checks the Python launcher, PATH, standard install folders, and the Windows Python registry. If none works and `winget` is available, the script offers to install Python 3.12 for the current Windows user.
+- frontend/src/App.tsx собирает экраны React. ChatInput, ChatMessage и ModelGrid отвечают за ввод, ответы и модели. Интерфейс и редактор используют Button.tsx, theme.ts и общие CSS. Временные меню получают копию шаблона Button. Предпросмотр изолирован в Shadow DOM, использует тот же CSS и текущие правила темы.
+- frontend/src/chatApi.ts описывает мост pywebview. chatStore.ts хранит состояние, controller.tsx связывает события окна и операции экрана. В редакторе и всплывающих меню часть взаимодействий управляется через DOM.
+- backend/app.py создаёт окно. backend/api/bridge.py собирает API из модулей services и storage. В models/chat.py находится проверка настроек чата. backend/core содержит функции интеграции с Windows, голосовыми движками и локальными ресурсами.
+- models.json остаётся рядом с main.py или EXE. Для сборки EXE запустите build_exe.bat. Переносите весь каталог сборки вместе с frontend/dist.
 
-The build is staged under `build\stage-dist`. A failed PyInstaller run leaves the previous `dist\KernelAI.exe` in place. A successful build replaces it. The script also recreates `.buildenv` and `build`, so keep source files and personal data outside those generated folders.
+## Проверки
 
-## Project map
+Выполняйте команды из developer_version. Первая команда проверяет TypeScript, собирает интерфейс и запускает тесты JavaScript и Python. Две следующие проверяют реальный мост и стили кнопки отправки в скрытом окне WebView2 с временным хранилищем.
 
-- `main.py` — desktop window, WebView2 setup, and permission handling.
-- `backend.py` — Python API exposed to the UI; chat, model, voice, and update tasks.
-- `core.py` — Ollama integration, settings/history persistence, attachment parsing, downloads, voice engines, and system metrics.
-- `web/` — app screens and frontend behavior.
-- `models.json` — curated model catalogue.
-- `build_exe.bat` — supported one-file Windows build.
+```powershell
+python scripts/build.py --check
+python -m scripts.smoke_webview
+$env:TEST_FROST="off"
+python -m scripts.smoke_webview
+Remove-Item Env:TEST_FROST
+```
 
-## Attachment limits
-
-Current attachment limits are intentionally generous: an individual attachment and the combined attachments in one request are each capped at 512 MiB. Stored chat images also have 512 MiB per-chat and total caps. Extracted text is capped separately at 200,000 characters per file. These limits are enforced in both `web/app.js` and `backend.py`/`core.py`; change them together only when reviewing memory use and chat-history storage behavior.
+Для чистой установки зависимостей из файла блокировки и всех автоматических проверок запустите `python scripts/build.py --ci --check`. В frontend при наличии npm в PATH доступны npm ci, npm run typecheck, npm run build и npm test. Vite в браузере не предоставляет API Python. Для полноценной проверки используйте main.py. Скрипт update_ui.bat позволяет импортировать свежие исходники из загрузок с подтверждением, резервным копированием и проверкой сборки.
