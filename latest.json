@@ -1,6 +1,6 @@
 {
   "version": "2.0.16",
   "url": "https://github.com/kyrylopov/Kernels/releases/download/v2.0.16/KernelAI.exe",
-  "sha256": "cbf76bc2d9591f783444f0e45c600c4ae6f76581488b07d2a33cae717ea82037",
+  "sha256": "efd2b1a4dc7934fbce4b34d34dfcc3798898b3e63ddaab485ea36533e96da1d6",
   "notes": "Приложение переписано на TypeScript. Добавлен раздел Kernel Code. Исправлены баги."
 }
